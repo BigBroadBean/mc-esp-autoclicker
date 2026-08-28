@@ -1,11 +1,11 @@
 // ============================================================
-//  aimbot.cpp — 角度域磁吸自瞄
+//  aimbot.cpp — 碰撞箱最小纠偏自瞄
 //
 // 设计要点：
 //   1) 游戏渲染线程负责实体筛选、遮挡检测与角度误差发布；移动线程不碰 JNI。
-//   2) FOV、目标排序和锁定都在角度域完成，不随分辨率或画面 FOV 漂移。
-//   3) 读取 Minecraft 真实鼠标灵敏度，把角度误差换算为原生鼠标计数。
-//   4) 250Hz 控制器按实际时间步进，有加减速、亚像素累加、死区滞回和手动让权。
+//   2) FOV / 排序看碰撞箱最近角，未进盒时瞄准最近可达点，进盒后再过渡第二落点。
+//   3) 预判使用（目标 − 自身）相对速度；跳跃不抬准星，下落可带少量竖直提前。
+//   4) 250Hz 控制器：反应缓入、分段增益、偏航先行、矢量截断，手感不随分辨率漂移。
 // ============================================================
 #include "aimbot.h"
 #include "math3d.h"
@@ -144,6 +144,73 @@ bool ray_aabb(double ox, double oy, double oz,
     return true;
 }
 
+void aabb_center(const Aabb& b, double& x, double& y, double& z) {
+    x = (b.minX + b.maxX) * 0.5;
+    y = (b.minY + b.maxY) * 0.5;
+    z = (b.minZ + b.maxZ) * 0.5;
+}
+
+void clamp_to_aabb(const Aabb& b, double& x, double& y, double& z) {
+    x = clampd(x, b.minX, b.maxX);
+    y = clampd(y, b.minY, b.maxY);
+    z = clampd(z, b.minZ, b.maxZ);
+}
+
+void inset_toward_center(const Aabb& b, double frac, double& x, double& y, double& z) {
+    frac = clampd(frac, 0.0, 0.95);
+    double cx, cy, cz;
+    aabb_center(b, cx, cy, cz);
+    x += (cx - x) * frac;
+    y += (cy - y) * frac;
+    z += (cz - z) * frac;
+}
+
+Aabb height_band(const Aabb& b, double heightFrac, double halfRatio) {
+    Aabb band = b;
+    const double h = std::max(1e-6, b.maxY - b.minY);
+    const double preferred = b.minY + h * clampd(heightFrac, 0.0, 1.0);
+    const double half = std::max(0.05, h * halfRatio);
+    band.minY = clampd(preferred - half, b.minY, b.maxY);
+    band.maxY = clampd(preferred + half, b.minY, b.maxY);
+    if (band.maxY < band.minY) std::swap(band.minY, band.maxY);
+    return band;
+}
+
+// 视线到 AABB 的最近可达点：命中则取进入点（角距为 0），未命中则取箱上最近点。
+void closest_point_on_aabb_to_ray(double ox, double oy, double oz,
+                                  double fx, double fy, double fz,
+                                  const Aabb& b,
+                                  double& outX, double& outY, double& outZ,
+                                  bool& hit, double& tHit) {
+    if (ray_aabb(ox, oy, oz, fx, fy, fz, b, tHit)) {
+        outX = ox + fx * tHit;
+        outY = oy + fy * tHit;
+        outZ = oz + fz * tHit;
+        hit = true;
+        return;
+    }
+    hit = false;
+    tHit = 0.0;
+
+    double cx, cy, cz;
+    aabb_center(b, cx, cy, cz);
+    double t = (cx - ox) * fx + (cy - oy) * fy + (cz - oz) * fz;
+    if (t < 0.0) t = 0.0;
+    outX = ox + fx * t;
+    outY = oy + fy * t;
+    outZ = oz + fz * t;
+    clamp_to_aabb(b, outX, outY, outZ);
+
+    const double dx = outX - ox, dy = outY - oy, dz = outZ - oz;
+    const double t2 = dx * fx + dy * fy + dz * fz;
+    if (t2 > 0.0) {
+        outX = ox + fx * t2;
+        outY = oy + fy * t2;
+        outZ = oz + fz * t2;
+        clamp_to_aabb(b, outX, outY, outZ);
+    }
+}
+
 float angular_distance(const CamBasis& cb,
                        double camX, double camY, double camZ,
                        double wx, double wy, double wz) {
@@ -185,13 +252,14 @@ float fov_radius_pixels(float fullAimFov, float cameraFov, int screenW, int scre
 }
 
 // ------------------------------------------------------------
-// 速度时域平滑：位置直接使用游戏的 partialTick 插值值，不再额外制造延迟。
+// 速度估计：JNI 动量与位置差分融合，再减去本地玩家速度得到相对速度。
 // ------------------------------------------------------------
 struct EntMotion {
-    double vx = 0.0;
-    double vz = 0.0;
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    double px = 0.0, py = 0.0, pz = 0.0;
     DWORD lastMs = 0;
     bool inited = false;
+    bool hasPos = false;
 };
 
 std::unordered_map<int, EntMotion> g_entMotion;
@@ -206,22 +274,57 @@ void prune_motion(DWORD now) {
     }
 }
 
-void smooth_velocity(int id, DWORD now, bool valid, double vx, double vz,
-                     double& outVx, double& outVz) {
+void estimate_motion(int id, DWORD now,
+                     double px, double py, double pz,
+                     bool hasJni, double jx, double jy, double jz,
+                     double localVx, double localVy, double localVz,
+                     double& outVx, double& outVy, double& outVz) {
     EntMotion& s = g_entMotion[id];
-    if (!s.inited || elapsed_ms(now, s.lastMs) > 250) {
-        s.vx = valid ? vx : 0.0;
-        s.vz = valid ? vz : 0.0;
-        s.inited = true;
-    } else if (valid) {
-        double dt = std::max(0.001, std::min(0.12, elapsed_ms(now, s.lastMs) * 0.001));
-        const double alpha = 1.0 - std::exp(-dt / 0.075);
-        s.vx += (vx - s.vx) * alpha;
-        s.vz += (vz - s.vz) * alpha;
+    double posVx = 0.0, posVy = 0.0, posVz = 0.0;
+    bool hasPosVel = false;
+    if (s.hasPos && elapsed_ms(now, s.lastMs) <= 250) {
+        const double dt = std::max(0.001, std::min(0.12, elapsed_ms(now, s.lastMs) * 0.001));
+        const double ticks = dt / 0.05;
+        if (ticks > 1e-6) {
+            posVx = (px - s.px) / ticks;
+            posVy = (py - s.py) / ticks;
+            posVz = (pz - s.pz) / ticks;
+            if (std::hypot(posVx, posVz) <= 3.5 && std::fabs(posVy) <= 4.0)
+                hasPosVel = true;
+        }
     }
+
+    double mx = 0.0, my = 0.0, mz = 0.0;
+    if (hasJni && hasPosVel) {
+        mx = jx * 0.55 + posVx * 0.45;
+        my = jy * 0.55 + posVy * 0.45;
+        mz = jz * 0.55 + posVz * 0.45;
+    } else if (hasJni) {
+        mx = jx; my = jy; mz = jz;
+    } else if (hasPosVel) {
+        mx = posVx; my = posVy; mz = posVz;
+    }
+
+    if (!s.inited || elapsed_ms(now, s.lastMs) > 250) {
+        s.vx = mx; s.vy = my; s.vz = mz;
+        s.inited = true;
+    } else {
+        const double dt = std::max(0.001, std::min(0.12, elapsed_ms(now, s.lastMs) * 0.001));
+        const double alpha = 1.0 - std::exp(-dt / 0.075);
+        s.vx += (mx - s.vx) * alpha;
+        s.vy += (my - s.vy) * alpha;
+        s.vz += (mz - s.vz) * alpha;
+    }
+    s.px = px; s.py = py; s.pz = pz;
     s.lastMs = now;
-    outVx = s.vx;
-    outVz = s.vz;
+    s.hasPos = true;
+
+    outVx = s.vx - localVx;
+    outVy = s.vy - localVy;
+    outVz = s.vz - localVz;
+    // 跳跃不加提前量（准星上抬最容易穿帮）；下落保留部分竖直提前。
+    if (outVy > 0.02) outVy = 0.0;
+    else outVy *= 0.70;
 }
 
 // ------------------------------------------------------------
@@ -449,6 +552,17 @@ void aimbot_update_target(const CamData& cam, int screenW, int screenH,
     constexpr DWORD kFovGraceMs = 150;
     constexpr DWORD kOcclusionGraceMs = 180;
 
+    double localVx = 0.0, localVy = 0.0, localVz = 0.0;
+    const bool needPrediction = cfg.predictionTicks > 0;
+    if (needPrediction) {
+        const PlayerInfo lp = jvm_read_player();
+        if (lp.ok) {
+            localVx = lp.vx;
+            localVy = lp.vy;
+            localVz = lp.vz;
+        }
+    }
+
     std::vector<AimCandidate> cands;
     cands.reserve(entities.size());
     bool currentFovExpired = false;
@@ -473,18 +587,21 @@ void aimbot_update_target(const CamData& cam, int screenW, int screenH,
         const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (!(distance > 0.01 && distance <= cfg.maxDistance)) continue;
 
-        double svx = 0.0, svz = 0.0;
-        const bool needPrediction = cfg.predictionTicks > 0;
+        double svx = 0.0, svy = 0.0, svz = 0.0;
         if (needPrediction)
-            smooth_velocity(e.id, now, e.hasVelocity, e.vx, e.vz, svx, svz);
+            estimate_motion(e.id, now, px, py, pz,
+                            e.hasVelocity, e.vx, e.vy, e.vz,
+                            localVx, localVy, localVz,
+                            svx, svy, svz);
 
         int prediction = cfg.predictionTicks;
         if (distance < 4.0) prediction = 0;
         else if (distance < 8.0)
             prediction = (int)std::lround(prediction * (distance - 4.0) / 4.0);
 
-        // 服务端速度按 blocks/tick；限制最大提前量，防止瞬移/击退尖峰把落点甩出屏幕。
+        // 相对速度按 blocks/tick；限制最大提前量，防止击退尖峰把落点甩飞。
         double leadX = svx * prediction;
+        double leadY = svy * prediction;
         double leadZ = svz * prediction;
         const double leadLen = std::hypot(leadX, leadZ);
         const double maxLead = std::min(6.0, std::max(0.0, distance * 0.35));
@@ -492,6 +609,7 @@ void aimbot_update_target(const CamData& cam, int screenW, int screenH,
             leadX *= maxLead / leadLen;
             leadZ *= maxLead / leadLen;
         }
+        leadY = clampd(leadY, -2.0, 0.0);
         const double halfW = (double)e.bbw * 0.5;
 
         AimCandidate c;
@@ -501,22 +619,31 @@ void aimbot_update_target(const CamData& cam, int screenW, int screenH,
         c.distance = distance;
         c.actualBox = {px - halfW, py, pz - halfW,
                        px + halfW, py + (double)e.bbh, pz + halfW};
-        c.targetBox = {c.actualBox.minX + leadX, c.actualBox.minY, c.actualBox.minZ + leadZ,
-                       c.actualBox.maxX + leadX, c.actualBox.maxY, c.actualBox.maxZ + leadZ};
+        c.targetBox = {c.actualBox.minX + leadX, c.actualBox.minY + leadY, c.actualBox.minZ + leadZ,
+                       c.actualBox.maxX + leadX, c.actualBox.maxY + leadY, c.actualBox.maxZ + leadZ};
 
-        c.bodyWx = px + leadX;
-        c.bodyWy = clampd(py + (double)e.bbh * heightFrac,
+        // 第二落点仍用预测箱的自定义高度中心；未进盒瞄准点在后面按最近可达点覆盖。
+        c.bodyWx = (c.targetBox.minX + c.targetBox.maxX) * 0.5;
+        c.bodyWy = clampd(c.targetBox.minY + (c.targetBox.maxY - c.targetBox.minY) * heightFrac,
                           c.targetBox.minY, c.targetBox.maxY);
-        c.bodyWz = pz + leadZ;
+        c.bodyWz = (c.targetBox.minZ + c.targetBox.maxZ) * 0.5;
         c.visWx = px;
         c.visWy = clampd(py + (double)e.bbh * heightFrac,
                          c.actualBox.minY, c.actualBox.maxY);
         c.visWz = pz;
 
-        // 获取/排序使用真实碰撞箱中心高度，不使用预测点；否则高 predictionTicks
-        // 会把原本在 FOV 内的目标提前移出候选。预测只作用于最终落点。
+        // FOV / 排序看真实碰撞箱最近角，不看胸口、不用预测点。
+        double closestX = 0.0, closestY = 0.0, closestZ = 0.0;
+        bool closestHit = false;
+        double closestT = 0.0;
+        closest_point_on_aabb_to_ray(cam.px, cam.py, cam.pz,
+                                     cb.fx, cb.fy, cb.fz, c.actualBox,
+                                     closestX, closestY, closestZ,
+                                     closestHit, closestT);
+        (void)closestHit;
+        (void)closestT;
         c.angle = angular_distance(cb, cam.px, cam.py, cam.pz,
-                                   c.visWx, c.visWy, c.visWz);
+                                   closestX, closestY, closestZ);
         c.inAcquireFov = c.angle <= acquireHalfDeg;
         c.inReleaseFov = c.angle <= releaseHalfDeg;
 
@@ -536,18 +663,20 @@ void aimbot_update_target(const CamData& cam, int screenW, int screenH,
         switch (cfg.priority) {
         case AIM_PRIORITY_DISTANCE:
             c.score = distance;
+            c.tie = c.angle;
             break;
         case AIM_PRIORITY_HEALTH:
             c.score = e.healthValid
                     ? (double)e.health / std::max(1.0, (double)e.maxHealth)
                     : 1.0;
+            c.tie = distance;
             break;
         case AIM_PRIORITY_CROSSHAIR:
         default:
             c.score = c.angle;
+            c.tie = distance;
             break;
         }
-        c.tie = c.angle;
         cands.push_back(c);
     }
 
@@ -664,7 +793,20 @@ void aimbot_update_target(const CamData& cam, int screenW, int screenH,
     double targetZ = picked.bodyWz;
     float secondProgress = 0.0f;
 
-    if (locked) {
+    if (!locked) {
+        // 未进盒：瞄准预测碰撞箱在瞄准高度条带上的最近可达点，只纠到能打中。
+        const Aabb band = height_band(picked.targetBox, heightFrac, 0.10);
+        bool bandHit = false;
+        double bandT = 0.0;
+        closest_point_on_aabb_to_ray(cam.px, cam.py, cam.pz,
+                                     cb.fx, cb.fy, cb.fz, band,
+                                     targetX, targetY, targetZ, bandHit, bandT);
+        (void)bandT;
+        if (!bandHit) {
+            const double inset = 0.08 + 0.10 * clampd((picked.distance - 3.0) / 16.0, 0.0, 1.0);
+            inset_toward_center(band, inset, targetX, targetY, targetZ);
+        }
+    } else {
         const double bw = picked.targetBox.maxX - picked.targetBox.minX;
         const double bh = picked.targetBox.maxY - picked.targetBox.minY;
         const double bd = picked.targetBox.maxZ - picked.targetBox.minZ;
@@ -817,6 +959,7 @@ struct AimSession {
     DWORD startMs = 0;
     DWORD handsOffUntil = 0;
     uint32_t lastGen = 0;
+    int reactionDelayMs = 0;
 
     float velocityYaw = 0.0f;       // 度/秒
     float velocityPitch = 0.0f;
@@ -919,6 +1062,13 @@ void process_aim_mouse(const AimSettings& st, const AimTarget& t,
         s.started = true;
         s.entityId = t.entityId;
         s.startMs = now;
+        s.reactionDelayMs = st.reactionMs;
+        if (s.reactionDelayMs > 10) {
+            const int span = std::max(1, (int)(s.reactionDelayMs * 0.18f));
+            const unsigned seed = now * 1664525u + (unsigned)t.entityId * 1013904223u;
+            s.reactionDelayMs += (int)(seed % (unsigned)(span * 2 + 1)) - span;
+            if (s.reactionDelayMs < 0) s.reactionDelayMs = 0;
+        }
     }
 
     if (t.gen != s.lastGen) {
@@ -945,15 +1095,12 @@ void process_aim_mouse(const AimSettings& st, const AimTarget& t,
         session_stop_motion(s);
         return;
     }
-    if (elapsed_ms(now, s.startMs) < (DWORD)st.reactionMs) {
-        session_stop_motion(s);
-        return;
-    }
 
     const float remainingYaw = t.yawError - s.spentCountsX * degPerCount;
     const float remainingPitch = t.pitchError - s.spentCountsY * degPerCount;
     const float remainingPx = angular_error_to_pixels(remainingYaw, remainingPitch,
                                                        t.cameraFov, t.screenH);
+    const float errDeg = std::hypot(remainingYaw, remainingPitch);
 
     // stability 表示“停手后的释放半径”，而不是首次停手距离：
     // 先收敛到约 1px/半个最小计数，再允许目标在配置半径内轻微移动。
@@ -975,31 +1122,60 @@ void process_aim_mouse(const AimSettings& st, const AimTarget& t,
         return;
     }
 
+    float reactionT = 1.0f;
+    if (s.reactionDelayMs > 0) {
+        const float elapsed = (float)elapsed_ms(now, s.startMs);
+        const float dur = (float)s.reactionDelayMs;
+        if (elapsed < dur) {
+            const float u = clampf(elapsed / std::max(1.0f, dur), 0.0f, 1.0f);
+            reactionT = u * u * (3.0f - 2.0f * u);
+        }
+    }
+
     const float smoothT = (float)(st.smooth - 1) / 9.0f;
     const float assistT = (float)st.assist / 10.0f;
+
+    float zoneGain;
+    if (errDeg > 18.0f) zoneGain = 1.18f;
+    else if (errDeg > 7.0f) zoneGain = 0.82f + 0.36f * ((errDeg - 7.0f) / 11.0f);
+    else zoneGain = 0.38f + 0.44f * (errDeg / 7.0f);
+
+    const float yawAbs = std::fabs(remainingYaw);
+    const float pitchAbs = std::fabs(remainingPitch);
+    float pitchScale = 1.0f;
+    if (yawAbs > 3.5f && yawAbs > pitchAbs * 1.12f)
+        pitchScale = 0.70f + 0.30f * clampf(pitchAbs / std::max(0.001f, yawAbs), 0.0f, 1.0f);
+
     const float response = std::pow(std::max(0.0f, assistT), 0.72f) *
-                           t.assistMul * st.mouseSensitivity;
-    const float settleSeconds = 0.025f + smoothT * 0.125f;
+                           t.assistMul * st.mouseSensitivity * reactionT * zoneGain;
+    const float settleSeconds = 0.022f + smoothT * 0.118f;
 
     float desiredYawRate = remainingYaw / settleSeconds * response;
-    float desiredPitchRate = remainingPitch / settleSeconds * response;
+    float desiredPitchRate = remainingPitch / settleSeconds * response * pitchScale;
 
-    const float maxBaseRate = 960.0f + (260.0f - 960.0f) * smoothT;
+    const float maxBaseRate = 880.0f + (250.0f - 880.0f) * smoothT;
     const float maxYawRate = maxBaseRate * (0.55f + 0.09f * st.assist) *
                              st.mouseSensitivity;
-    const float maxPitchRate = maxYawRate * 0.82f;
+    const float maxPitchRate = maxYawRate * 0.84f;
     desiredYawRate = clampf(desiredYawRate, -maxYawRate, maxYawRate);
     desiredPitchRate = clampf(desiredPitchRate, -maxPitchRate, maxPitchRate);
 
-    const float accelerationSeconds = 0.010f + smoothT * 0.030f;
+    const float accelerationSeconds = 0.009f + smoothT * 0.028f;
     const float velocityAlpha = 1.0f - std::exp(-dt / accelerationSeconds);
     s.velocityYaw += (desiredYawRate - s.velocityYaw) * velocityAlpha;
     s.velocityPitch += (desiredPitchRate - s.velocityPitch) * velocityAlpha;
 
     float stepYaw = s.velocityYaw * dt;
     float stepPitch = s.velocityPitch * dt;
-    if (std::fabs(stepYaw) > std::fabs(remainingYaw)) stepYaw = remainingYaw;
-    if (std::fabs(stepPitch) > std::fabs(remainingPitch)) stepPitch = remainingPitch;
+    const float stepLen = std::hypot(stepYaw, stepPitch);
+    const float remLen = std::hypot(remainingYaw, remainingPitch);
+    if (stepLen > remLen && stepLen > 1e-9f) {
+        const float scale = remLen / stepLen;
+        stepYaw *= scale;
+        stepPitch *= scale;
+        s.velocityYaw *= scale;
+        s.velocityPitch *= scale;
+    }
 
     s.countFracX += stepYaw / degPerCount;
     s.countFracY += stepPitch / degPerCount;
@@ -1100,7 +1276,7 @@ void aimbot_start(HWND gameHwnd) {
         esp_log("[aim] 自瞄线程创建失败");
         return;
     }
-    esp_log("[aim] 自瞄线程已启动（250Hz，角度域控制）");
+    esp_log("[aim] 自瞄线程已启动（250Hz，碰撞箱最小纠偏）");
 }
 
 void aimbot_stop() {

@@ -3,7 +3,7 @@
 //   - 采集：在 SwapBuffers 钩子（游戏渲染线程）内用 GetEnv 复用 JNIEnv，
 //     不新建线程、不 AttachCurrentThread，规避在线反作弊检测
 //   - 连点器：独立伪装线程 PostMessage 到游戏窗口；Insert 呼出 GDI 菜单
-//   - 自瞄已移除；共享内存 / 外部消息传递已移除
+//   - 自瞄：碰撞箱最小纠偏 + 相对速度预判 + 独立 250Hz 拟人化鼠标线程
 // ============================================================
 #include "common.h"
 #include "math3d.h"
@@ -12,6 +12,8 @@
 #include "glrender.h"
 #include "clicker.h"
 #include "aimbot.h"
+#include "jumpreset.h"
+#include "smartcrit.h"
 
 #include <windowsx.h>   // GET_X_LPARAM / GET_Y_LPARAM / GET_WHEEL_DELTA_WPARAM
 
@@ -52,9 +54,8 @@ static std::shared_ptr<const EspConfig> esp_cfg_get() {
     return std::atomic_load(&g_espCfgSnapshot);
 }
 
-// 夜航仪表盘主题：菜单、Toast、HUD 共用同一套语义色。
-// 直角面板和细色轨保留 Minecraft 工具/仪器的硬朗感，
-// 视觉层次由 surface、keyline、signal 三层结构完成。
+// 氧化铜测绘板：菜单、Toast、HUD 共用同一套语义色。
+// 深板岩底、铜锈描边、灯笼金强调；开关用胶囊，热键用芯片，选中行用指南针刻度。
 struct UiTheme {
     uint32_t surface;
     uint32_t surfaceRaised;
@@ -74,21 +75,21 @@ struct UiTheme {
 };
 
 static const UiTheme kUiTheme = {
-    0x0A1018,  // surface
-    0x0E1824,  // surfaceRaised
-    0x17374A,  // surfaceSelected
-    0x163047,  // surfaceHover
-    0x29445A,  // keyline
-    0x42647B,  // keylineBright
-    0xE8F3F5,  // text
-    0x91A8B3,  // textDim
-    0x607985,  // textMuted
-    0x62D6E8,  // accent
-    0x5ED6A5,  // success
-    0xF3B562,  // warning
-    0xF27672,  // danger
-    0x20364A,  // track
-    0xD5F1F2   // thumb
+    0x141612,  // surface        深板岩橄榄
+    0x1C2018,  // surfaceRaised
+    0x3A3220,  // surfaceSelected 灯笼金洗
+    0x252A20,  // surfaceHover
+    0x4A5844,  // keyline        铜锈
+    0x7A9168,  // keylineBright
+    0xEDE6D4,  // text           骨白
+    0xA8A090,  // textDim
+    0x6F6B5E,  // textMuted
+    0xD4B06A,  // accent         灯笼金
+    0x7BA86A,  // success        苔绿
+    0xD4A04A,  // warning
+    0xC45C48,  // danger         红石
+    0x2A2E24,  // track
+    0xF0D9A0   // thumb
 };
 
 // ---- 右下角悬浮提示（单条，最新覆盖）----
@@ -691,7 +692,8 @@ static void project_other_bow_predicts(const CamData& cam,
 //     全部由 Overlay::WndProc 投递到本模块，不再用 GetAsyncKeyState 模拟鼠标。
 //     左键点击行/标签页，拖拽滑块，滚轮选择行，点击面板外关闭。
 //   键盘：
-//     Insert 开/关，↑↓ 选择，←→ 调整，Tab 切页，Enter 切换/绑键，Esc 关闭。
+//     Insert 开/关，↑↓ 选择，←→ 调整，Tab 切页，Enter 切换/绑键。
+//     Esc：关闭菜单；正在绑定热键时清空为未绑定并保存。
 //
 //   分页原则：子功能归入其服务的父功能。
 //     连点页：总开关 / 左右键及其 CPS、预设 / 保持模式 / 连点热键
@@ -699,11 +701,12 @@ static void project_other_bow_predicts(const CamData& cam,
 //     高级页：随机 CPS / 拟人化 / CPS 上限 / 定时停止
 //     ESP 页：开关 / 过滤 / 盒子 / 名字 / 射线 / 距离 / 轨迹
 //     自瞄页：开关 / 触发模式 / 目标过滤 / 优先级 / 平滑 / 可视化
+//     战斗页：反击退 / Smart 暴击（只在下落时处理疾跑）
 //     系统页：配置方案 / 方案热键
 // ============================================================
 
-enum MenuPage { PAGE_CLICK = 0, PAGE_GATE, PAGE_ADV, PAGE_ESP, PAGE_AIM, PAGE_SYS, PAGE_COUNT };
-static const wchar_t* kPageNames[PAGE_COUNT] = { L"连点", L"门控", L"高级", L"ESP", L"自瞄", L"系统" };
+enum MenuPage { PAGE_CLICK = 0, PAGE_GATE, PAGE_ADV, PAGE_ESP, PAGE_AIM, PAGE_COMBAT, PAGE_SYS, PAGE_COUNT };
+static const wchar_t* kPageNames[PAGE_COUNT] = { L"连点", L"门控", L"高级", L"ESP", L"自瞄", L"战斗", L"系统" };
 
 enum MenuItem {
     MI_CLICKER = 0,
@@ -732,6 +735,9 @@ enum MenuItem {
     MI_AIM_TARGET2, MI_AIM_TARGET2_SMOOTH, MI_AIM_STABILITY,
     MI_AIM_ASSIST, MI_AIM_HEIGHT, MI_AIM_STICKY,
     MI_AIM_VISIBLE, MI_AIM_VISUAL,
+    MI_KB, MI_KB_KEY, MI_KB_DELAY, MI_KB_HOLD, MI_KB_WAIT,
+    MI_SC, MI_SC_KEY, MI_SC_MODE, MI_SC_TARGET, MI_SC_KB_ONLY,
+    MI_SC_COOLDOWN, MI_SC_RESTORE, MI_SC_WINDOW,
     MI_PROFILE, MI_PROFILE_KEY,
     MI_COUNT
 };
@@ -800,6 +806,12 @@ static const int kPageAimItems[kMenuMaxRows] = {
     MI_AIM_HEIGHT, MI_AIM_TARGET2, MI_AIM_TARGET2_SMOOTH, MI_AIM_STABILITY,
     MI_AIM_STICKY, MI_AIM_VISIBLE, MI_AIM_VISUAL
 };
+static const int kPageCombatItems[kMenuMaxRows] = {
+    MI_KB, MI_KB_KEY, MI_KB_DELAY, MI_KB_WAIT,
+    MI_SC, MI_SC_KEY, MI_SC_MODE, MI_SC_TARGET, MI_SC_KB_ONLY,
+    MI_SC_COOLDOWN, MI_SC_RESTORE, MI_SC_WINDOW,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+};
 static const int kPageSysItems[kMenuMaxRows] = {
     MI_PROFILE, MI_PROFILE_KEY, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
     -1, -1,
@@ -812,9 +824,9 @@ static const int kPageSysItems[kMenuMaxRows] = {
 
 
 static const int* kPageItems[PAGE_COUNT] = {
-    kPageClickItems, kPageGateItems, kPageAdvItems, kPageEspItems, kPageAimItems, kPageSysItems
+    kPageClickItems, kPageGateItems, kPageAdvItems, kPageEspItems, kPageAimItems, kPageCombatItems, kPageSysItems
 };
-static const int kPageRowCount[PAGE_COUNT] = { 9, 6, 7, 14, 23, 2 };
+static const int kPageRowCount[PAGE_COUNT] = { 9, 6, 7, 14, 23, 12, 2 };
 
 struct MenuItemDef { const wchar_t* label; const wchar_t* tip; };
 static const MenuItemDef kMenuItemDefs[MI_COUNT] = {
@@ -826,11 +838,11 @@ static const MenuItemDef kMenuItemDefs[MI_COUNT] = {
     { L"右键 CPS",     L"右键每秒点击次数，拖动滑块或按 ←→ 微调。" },
     { L"右键预设",     L"一键套用右键 CPS 预设：6/10/15/20/30/40。" },
     { L"保持模式",     L"开启后无需按住鼠标即可持续连点，再按连点热键停止。" },
-    { L"连点热键",     L"启停连点器的快捷键；Enter 后按任意键绑定。" },
+    { L"连点热键",     L"启停连点器的快捷键。Enter 后按新键绑定，Esc 清空并保存。" },
     { L"仅可攻击时左键", L"开启后仅当准星目标是存活、可攻击的非自身生物时，左键才连点。" },
-    { L"攻击门控热键", L"快速开关“仅可攻击时左键”的快捷键。" },
+    { L"攻击门控热键", L"快速开关“仅可攻击时左键”。Enter 后按新键绑定，Esc 清空并保存。" },
     { L"仅持方块时右键", L"开启后仅当主手持有方块类物品（BlockItem）时，右键才连点。" },
-    { L"放置门控热键", L"快速开关“仅持方块时右键”的快捷键。" },
+    { L"放置门控热键", L"快速开关“仅持方块时右键”。Enter 后按新键绑定，Esc 清空并保存。" },
     { L"光标门控",     L"开启后系统光标可见（背包/聊天/菜单）时自动暂停左右键连点。" },
     { L"游戏内门控",   L"开启后仅当已进入世界（player 存在）时连点；主菜单/加载界面自动暂停。" },
     { L"随机 CPS",     L"在基础 CPS 上叠加 ±N 的随机波动，模拟真人点击。" },
@@ -841,7 +853,7 @@ static const MenuItemDef kMenuItemDefs[MI_COUNT] = {
     { L"定时停止",     L"连点器开启 N 秒后自动停止。" },
     { L"停止秒数",     L"定时自动停止的秒数，1..3600。" },
     { L"ESP",          L"开关 ESP 绘制：盒子 / 名字 / 轨迹等。默认关闭。" },
-    { L"ESP 快捷键",   L"直接开关 ESP 的热键，按 Enter 后按任意键绑定。" },
+    { L"ESP 快捷键",   L"直接开关 ESP 的热键。Enter 后按新键绑定，Esc 清空并保存。" },
     { L"显示玩家",     L"是否绘制玩家实体。" },
     { L"显示生物",     L"是否绘制怪物/动物等生物实体。" },
     { L"显示其他",     L"是否绘制掉落物、弹射物等非生物实体。" },
@@ -854,31 +866,44 @@ static const MenuItemDef kMenuItemDefs[MI_COUNT] = {
     { L"最大距离",     L"只绘制此距离内的实体，10..500 格。" },
     { L"弹射物轨迹",   L"预测箭/雪球/末影珍珠飞行轨迹与弓蓄力抛物线。" },
     { L"轨迹 tick",    L"弹射物轨迹预测长度，5..63 tick（20 tick = 1 秒）。" },
-    { L"自瞄",         L"自瞄总开关。角度域目标选择与真实灵敏度适配，默认胸口磁吸而非瞬间锁死。" },
+    { L"自瞄",         L"自瞄总开关。未进盒时只把准星拉到碰撞箱最近可达点，进盒后再过渡到第二落点。" },
     { L"触发模式",     L"按住左键 / 按住右键 / 按住自瞄键 / 自瞄键切换 / 始终瞄准。" },
-    { L"自瞄键",       L"按住或切换自瞄的快捷键；Enter 后按任意键绑定。" },
-    { L"自瞄开关热键", L"游戏内直接开/关自瞄总开关的快捷键，和 ESP 开关热键同级；Enter 后按任意键绑定。" },
+    { L"自瞄键",       L"按住或切换自瞄的快捷键。Enter 后按新键绑定，Esc 清空并保存。" },
+    { L"自瞄开关热键", L"游戏内直接开/关自瞄总开关的快捷键。Enter 后按新键绑定，Esc 清空并保存。" },
     { L"目标玩家",     L"是否把玩家纳入自瞄目标。" },
     { L"目标生物",     L"是否把怪物/动物等生物纳入自瞄目标。" },
     { L"目标其他",     L"是否把其他实体纳入自瞄目标（弹射物永远排除）。" },
-    { L"优先目标",     L"准星最近：离准星角距最小；距离最近；血量最低。" },
-    { L"视野范围",     L"角度域获取 FOV，10..180 度（全角）；当前目标另有约 1.18x 释放 FOV 防抖。" },
+    { L"优先目标",     L"准星最近：离碰撞箱角距最小；距离最近；血量最低。同等时优先更近的目标。" },
+    { L"视野范围",     L"碰撞箱任意部位进入此全角即算获取，10..180 度；当前目标另有约 1.18x 释放 FOV。" },
     { L"最大距离",     L"只瞄准此距离内的目标，5..200 格。" },
-    { L"平滑度",       L"角度域加减速与收敛速度：1 最快，10 最柔；不受游戏帧率和分辨率影响。" },
-    { L"反应延迟",     L"真正获取或切换到新目标后的停顿；保持同一目标不会重复等待，0..300 毫秒。" },
+    { L"平滑度",       L"加减速与收敛：1 最快，10 最柔。大误差快跟、小误差轻吸，偏航略先行。" },
+    { L"反应延迟",     L"获取/切换新目标后缓入发力，不是硬停；同一目标不重复等待，0..300 毫秒。" },
     { L"速度微调",     L"游戏真实鼠标灵敏度已自动读取；此项只微调自瞄速度，1.00 为推荐基准。" },
-    { L"预判 tick",    L"按平滑后的水平速度外推 0..20 tick；近战自动关闭，竖直不加提前量。" },
+    { L"预判 tick",    L"按自身与目标的相对速度外推 0..20 tick；近战关闭。下落可带竖直，跳跃不抬准星。" },
     { L"切换冷却",     L"锁定新目标后此时间内不切换目标，0..2000 毫秒。" },
     { L"第二目标",     L"准星进入碰撞箱后的落点：自身视平线 / 进盒高度 / 保持进盒点 / 自定义高度中心。" },
     { L"二段平滑",     L"从真实进盒点过渡到第二落点的时间，1 快 10 柔；出盒后重新建立进盒点。" },
     { L"稳定度",       L"先收敛到约 1px/半个最小鼠标计数，再允许目标在此半径内轻微移动而停手，0..30px。" },
     { L"辅助强度",     L"控制纠偏比例：0 只选目标不动鼠标，6 推荐磁吸，10 强纠；进盒后自动降权。" },
-    { L"瞄准高度",     L"碰撞箱底部向上的落点百分比，45 腿 / 62 胸口 / 80 头。" },
+    { L"瞄准高度",     L"碰撞箱底部向上的落点百分比，45 腿 / 62 胸口 / 80 头。未进盒时作为高度条带。" },
     { L"黏锁",         L"当前目标需要明显更差才切换；短暂越出释放 FOV 或被墙挡住时保留目标但停手。" },
     { L"视线检测",     L"开启后只获取可见目标；当前目标被墙挡住有短宽限，但宽限内绝不穿墙移动。" },
     { L"自瞄显示",     L"0=不显示 1=目标点 2=目标点+瞄准线 3=再显示 FOV 圈。" },
+    { L"反击退",       L"不改、不丢速度包。被打时若在地面，在本 tick travel 之前 jump reset；空中则在等待窗口内落地后再跳。" },
+    { L"反击退热键",   L"游戏内直接开/关反击退。Enter 后按新键绑定，Esc 清空并保存。" },
+    { L"起跳延迟",     L"受击 episode 开始后再等这么久才跳。建议 0（当 tick）。0..150 毫秒。" },
+    { L"放包后再跳",   L"兼容旧配置项，当前不使用；保持 0 即可。" },
+    { L"落地等待",     L"受击后如果已经飞起，最多等待此时间落地再做 jump reset；超时放弃，200..2500 毫秒。" },
+    { L"Smart 暴击",   L"不自动跳起。只在下落、存在攻击意图且需要时松 W 或点 S，取消疾跑后让下一次攻击尝试暴击。" },
+    { L"暴击热键",     L"游戏内直接开/关 Smart 暴击。Enter 后按新键绑定，Esc 清空并保存。默认 F12。" },
+    { L"暴击方式",     L"自动：有 W 时优先点 S，避免夺取 W 的控制权；没有 W 时再松 W。也可强制选择。" },
+    { L"仅有目标",     L"开启后仅当准星命中存活且可攻击目标时才处理移动输入，避免无目标松 W。" },
+    { L"仅受击下落",   L"开启后只处理 hurtTime/hurtMarked 仍在窗口内的受击下落；关闭后普通跳跃下落也可辅助。" },
+    { L"动作冷却",     L"两次 Smart 暴击移动动作之间的最小间隔，100..1000 毫秒。" },
+    { L"恢复 W",       L"松开攻击后恢复 W 前的缓冲时间；落地时也会恢复，0..250 毫秒。" },
+    { L"击飞窗口",     L"hurtTime 结束后仍保留的击飞识别窗口，用于玩家下落时及时卡暴击，250..1500 毫秒。" },
     { L"配置方案",     L"切换整套连点参数方案，4 套方案独立保存。" },
-    { L"方案热键",     L"游戏内按此键循环切换 4 套连点方案；Enter 后按任意键绑定。" },
+    { L"方案热键",     L"游戏内按此键循环切换 4 套连点方案。Enter 后按新键绑定，Esc 清空并保存。" },
 };
 
 static const wchar_t* kHumanNames[4] = { L"均匀", L"双击连招", L"呼吸波动", L"疲劳递减" };
@@ -888,6 +913,7 @@ static const wchar_t* kAimModeNames[AIM_TRIGGER_COUNT] = {
 static const wchar_t* kAimPriorityNames[3] = { L"准星最近", L"距离最近", L"血量最低" };
 static const wchar_t* kAimTarget2Names[AIM_SECOND_COUNT] = { L"视平线中心", L"进盒高度中心", L"保持进盒点", L"自定义高度中心" };
 static const wchar_t* kAimVisualNames[4] = { L"关闭", L"目标点", L"点+线", L"全部" };
+static const wchar_t* kSmartCritModeNames[SMART_CRIT_RELEASE_COUNT] = { L"自动", L"松 W", L"点 S" };
 
 // ---- 菜单缓存与状态 ----
 struct MenuCache {
@@ -914,21 +940,30 @@ struct StatusBarCache {
 };
 static StatusBarCache g_statusBarCache;   // 只由游戏渲染线程访问
 
-static constexpr int kMenuRowH = 17;
-static constexpr int kMenuHeaderH = 24;
-static constexpr int kMenuTabH = 22;
-static constexpr int kMenuTipH = 38;
-static constexpr int kMenuFooterH = 20;
+static constexpr int kMenuRowH = 20;
+static constexpr int kMenuHeaderH = 30;
+static constexpr int kMenuTabH = 24;
+static constexpr int kMenuTipH = 42;
+static constexpr int kMenuFooterH = 24;
+static constexpr int kMenuRadius = 8;
+
+static int menu_page_rows() {
+    int page = g_menuPage.load(std::memory_order_relaxed);
+    if (page < 0 || page >= PAGE_COUNT) page = 0;
+    return kPageRowCount[page];
+}
 
 static int menu_panel_height() {
-    return kMenuHeaderH + kMenuTabH + kMenuMaxRows * kMenuRowH + kMenuTipH + kMenuFooterH;
+    return kMenuHeaderH + kMenuTabH + menu_page_rows() * kMenuRowH + kMenuTipH + kMenuFooterH;
 }
 
 static void menu_panel_rect(int w, int h, int& px, int& py, int& pw, int& ph) {
-    pw = (std::min)(430, w - 16);
+    pw = (std::min)(456, w - 16);
+    if (pw < 280) pw = (std::max)(240, w - 16);
     ph = menu_panel_height();
-    px = w - pw - 10;
-    py = h - ph - 8;
+    px = w - pw - 12;
+    if (px < 8) px = 8;
+    py = h - ph - 10;
     if (py < 8) py = 8;
 }
 
@@ -951,7 +986,7 @@ static int menu_hit_row_abs(int py, int y) {
     int rel = y - (py + kMenuHeaderH + kMenuTabH);
     if (rel < 0) return -1;
     int row = rel / kMenuRowH;
-    if (row < 0 || row >= kMenuMaxRows) return -1;
+    if (row < 0 || row >= menu_page_rows()) return -1;
     return row;
 }
 
@@ -970,14 +1005,49 @@ static bool menu_is_slider(int item) {
            item == MI_AIM_SENS || item == MI_AIM_PREDICT ||
            item == MI_AIM_COOLDOWN || item == MI_AIM_TARGET2_SMOOTH ||
            item == MI_AIM_STABILITY || item == MI_AIM_ASSIST ||
-           item == MI_AIM_HEIGHT;
+           item == MI_AIM_HEIGHT ||
+           item == MI_KB_DELAY || item == MI_KB_HOLD || item == MI_KB_WAIT ||
+           item == MI_SC_COOLDOWN || item == MI_SC_RESTORE || item == MI_SC_WINDOW;
+}
+
+static bool menu_is_hotkey(int item) {
+    return item == MI_HOTKEY || item == MI_ATTACK_KEY || item == MI_PLACE_KEY ||
+           item == MI_ESP_KEY || item == MI_PROFILE_KEY ||
+           item == MI_AIM_KEY || item == MI_AIM_TOGGLE_KEY || item == MI_KB_KEY ||
+           item == MI_SC_KEY;
+}
+
+static bool menu_is_toggle(int item) {
+    return item == MI_CLICKER || item == MI_LEFT || item == MI_RIGHT || item == MI_KEEP ||
+           item == MI_ATTACK_GATE || item == MI_PLACE_GATE ||
+           item == MI_CURSOR_GATE || item == MI_INGAME_GATE ||
+           item == MI_RANDOM || item == MI_AUTOSTOP ||
+           item == MI_ESP || item == MI_ESP_PLAYERS || item == MI_ESP_MOBS ||
+           item == MI_ESP_OTHERS || item == MI_ESP_BOX3D || item == MI_ESP_BOX2D ||
+           item == MI_ESP_FILL || item == MI_ESP_NAME || item == MI_ESP_TRACER ||
+           item == MI_ESP_TRAJ || item == MI_AIM || item == MI_AIM_PLAYERS ||
+           item == MI_AIM_MOBS || item == MI_AIM_OTHERS || item == MI_AIM_STICKY ||
+           item == MI_AIM_VISIBLE || item == MI_KB || item == MI_SC ||
+           item == MI_SC_TARGET || item == MI_SC_KB_ONLY;
+}
+
+static bool menu_row_has_rule(int page, int row) {
+    switch (page) {
+    case PAGE_CLICK: return row == 1 || row == 4 || row == 7;
+    case PAGE_GATE:  return row == 2 || row == 4;
+    case PAGE_ADV:   return row == 2 || row == 4;
+    case PAGE_ESP:   return row == 2 || row == 5 || row == 10 || row == 12;
+    case PAGE_AIM:    return row == 4 || row == 8 || row == 10 || row == 16 || row == 20;
+    case PAGE_COMBAT: return row == 2 || row == 4;
+    default:         return false;
+    }
 }
 
 static void menu_slider_rect_local(int panelW, int row, int& x0, int& x1) {
     (void)row;
-    x0 = 194;
-    x1 = panelW - 14;
-    if (x1 < x0 + 20) x1 = x0 + 20;
+    x0 = 132;
+    x1 = panelW - 62;
+    if (x1 < x0 + 24) x1 = x0 + 24;
 }
 
 static float clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
@@ -1006,6 +1076,12 @@ static float menu_slider_norm(int item, const EspConfig& cfg) {
     case MI_AIM_STABILITY: return clamp01((float)cfg.aim.stability / 30.0f);
     case MI_AIM_ASSIST:    return clamp01((float)cfg.aim.assist / 10.0f);
     case MI_AIM_HEIGHT:    return clamp01((float)(cfg.aim.aimHeight - 45) / 35.0f);
+    case MI_KB_DELAY:      return clamp01((float)cfg.jumpReset.delayMs / 150.0f);
+    case MI_KB_HOLD:       return clamp01((float)cfg.jumpReset.holdMs / 200.0f);
+    case MI_KB_WAIT:       return clamp01((float)(cfg.jumpReset.maxWaitMs - 200) / 2300.0f);
+    case MI_SC_COOLDOWN:   return clamp01((float)(cfg.smartCrit.cooldownMs - 100) / 900.0f);
+    case MI_SC_RESTORE:    return clamp01((float)cfg.smartCrit.restoreMs / 250.0f);
+    case MI_SC_WINDOW:     return clamp01((float)(cfg.smartCrit.knockbackWindowMs - 250) / 1250.0f);
     default: return 0.0f;
     }
 }
@@ -1035,6 +1111,12 @@ static void menu_slider_apply(int item, float t, EspConfig& cfg) {
     case MI_AIM_STABILITY: { int v = (int)(t * 30.0f + 0.5f); if (v < 0) v = 0; if (v > 30) v = 30; cfg.aim.stability = v; break; }
     case MI_AIM_ASSIST: { int v = (int)(t * 10.0f + 0.5f); if (v < 0) v = 0; if (v > 10) v = 10; cfg.aim.assist = v; break; }
     case MI_AIM_HEIGHT: { int v = 45 + (int)(t * 35.0f + 0.5f); if (v < 45) v = 45; if (v > 80) v = 80; cfg.aim.aimHeight = v; break; }
+    case MI_KB_DELAY: { int v = (int)(t * 150.0f + 0.5f); if (v < 0) v = 0; if (v > 150) v = 150; cfg.jumpReset.delayMs = v; break; }
+    case MI_KB_HOLD: { int v = (int)(t * 200.0f + 0.5f); if (v < 0) v = 0; if (v > 200) v = 200; cfg.jumpReset.holdMs = v; break; }
+    case MI_KB_WAIT: { int v = 200 + (int)(t * 2300.0f + 0.5f); if (v < 200) v = 200; if (v > 2500) v = 2500; cfg.jumpReset.maxWaitMs = v; break; }
+    case MI_SC_COOLDOWN: { int v = 100 + (int)(t * 900.0f + 0.5f); if (v < 100) v = 100; if (v > 1000) v = 1000; cfg.smartCrit.cooldownMs = v; break; }
+    case MI_SC_RESTORE: { int v = (int)(t * 250.0f + 0.5f); if (v < 0) v = 0; if (v > 250) v = 250; cfg.smartCrit.restoreMs = v; break; }
+    case MI_SC_WINDOW: { int v = 250 + (int)(t * 1250.0f + 0.5f); if (v < 250) v = 250; if (v > 1500) v = 1500; cfg.smartCrit.knockbackWindowMs = v; break; }
     default: break;
     }
 }
@@ -1043,6 +1125,8 @@ static void commit_config() {
     g_cfg.profiles[g_cfg.activeProfile] = g_cfg.clicker;
     clicker_apply_settings(g_cfg.clicker);
     aimbot_apply_settings(g_cfg.aim);
+    jumpreset_apply_settings(g_cfg.jumpReset);
+    smartcrit_apply_settings(g_cfg.smartCrit);
     esp_cfg_publish();
     config_save(g_cfg);
     g_menuDirty.store(true, std::memory_order_release);
@@ -1179,6 +1263,18 @@ static void menu_adjust(int item, int dir, bool fast) {
     case MI_AIM_VISIBLE: cfg.aim.visibleOnly = !cfg.aim.visibleOnly; break;
     case MI_AIM_VISUAL: { int v = cfg.aim.visualMode + dir; if (v < 0) v = 3; if (v > 3) v = 0; cfg.aim.visualMode = v; break; }
 
+    case MI_KB: cfg.jumpReset.enabled = !cfg.jumpReset.enabled; break;
+    case MI_KB_DELAY: { int step = fast ? 20 : 5; int v = cfg.jumpReset.delayMs + dir * step; if (v < 0) v = 0; if (v > 150) v = 150; cfg.jumpReset.delayMs = v; break; }
+    case MI_KB_HOLD: { int step = fast ? 20 : 5; int v = cfg.jumpReset.holdMs + dir * step; if (v < 0) v = 0; if (v > 200) v = 200; cfg.jumpReset.holdMs = v; break; }
+    case MI_KB_WAIT: { int step = fast ? 200 : 50; int v = cfg.jumpReset.maxWaitMs + dir * step; if (v < 200) v = 200; if (v > 2500) v = 2500; cfg.jumpReset.maxWaitMs = v; break; }
+    case MI_SC: cfg.smartCrit.enabled = !cfg.smartCrit.enabled; break;
+    case MI_SC_MODE: { int v = cfg.smartCrit.releaseMode + dir; if (v < 0) v = SMART_CRIT_RELEASE_COUNT - 1; if (v >= SMART_CRIT_RELEASE_COUNT) v = 0; cfg.smartCrit.releaseMode = v; break; }
+    case MI_SC_TARGET: cfg.smartCrit.requireTarget = !cfg.smartCrit.requireTarget; break;
+    case MI_SC_KB_ONLY: cfg.smartCrit.afterKnockbackOnly = !cfg.smartCrit.afterKnockbackOnly; break;
+    case MI_SC_COOLDOWN: { int step = fast ? 100 : 25; int v = cfg.smartCrit.cooldownMs + dir * step; if (v < 100) v = 100; if (v > 1000) v = 1000; cfg.smartCrit.cooldownMs = v; break; }
+    case MI_SC_RESTORE: { int step = fast ? 25 : 5; int v = cfg.smartCrit.restoreMs + dir * step; if (v < 0) v = 0; if (v > 250) v = 250; cfg.smartCrit.restoreMs = v; break; }
+    case MI_SC_WINDOW: { int step = fast ? 100 : 25; int v = cfg.smartCrit.knockbackWindowMs + dir * step; if (v < 250) v = 250; if (v > 1500) v = 1500; cfg.smartCrit.knockbackWindowMs = v; break; }
+
     default: return;
     }
     commit_config();
@@ -1202,11 +1298,18 @@ static void menu_capture_commit(int vk) {
     case MI_PROFILE_KEY: g_cfg.profileKey = vk; g_profileKeyAtomic.store(vk, std::memory_order_release); break;
     case MI_AIM_KEY: g_cfg.aim.triggerKey = vk; break;
     case MI_AIM_TOGGLE_KEY: g_cfg.aim.toggleKey = vk; break;
+    case MI_KB_KEY: g_cfg.jumpReset.toggleKey = vk; break;
+    case MI_SC_KEY: g_cfg.smartCrit.toggleKey = vk; break;
     default: break;
     }
     g_menuCaptureKey.store(false, std::memory_order_release);
     commit_config();
-    esp_log("[menu] 热键已绑定 target=%d vk=%d", target, vk);
+    if (vk == 0) {
+        show_toast(L"快捷键已清空", kUiTheme.warning);
+        esp_log("[menu] 热键已清空 target=%d", target);
+    } else {
+        esp_log("[menu] 热键已绑定 target=%d vk=%d", target, vk);
+    }
 }
 
 static bool key_down_any(int vk) {
@@ -1216,7 +1319,8 @@ static bool key_down_any(int vk) {
 static void menu_activate_item(int item) {
     switch (item) {
     case MI_HOTKEY: case MI_ATTACK_KEY: case MI_PLACE_KEY: case MI_ESP_KEY:
-    case MI_PROFILE_KEY: case MI_AIM_KEY: case MI_AIM_TOGGLE_KEY:
+    case MI_PROFILE_KEY: case MI_AIM_KEY: case MI_AIM_TOGGLE_KEY: case MI_KB_KEY:
+    case MI_SC_KEY:
         g_menuCaptureTarget.store(item, std::memory_order_release);
         g_menuCaptureKey.store(true, std::memory_order_release);
         g_menuDirty.store(true, std::memory_order_release);
@@ -1224,6 +1328,7 @@ static void menu_activate_item(int item) {
         break;
     case MI_PROFILE: case MI_LEFT_PRESET: case MI_RIGHT_PRESET: case MI_HUMAN_MODE:
     case MI_AIM_MODE: case MI_AIM_PRIORITY: case MI_AIM_TARGET2: case MI_AIM_VISUAL:
+    case MI_SC_MODE:
         menu_adjust(item, 1, false);
         break;
     default:
@@ -1275,6 +1380,8 @@ static void menu_mouse_down(int x, int y) {
         menu_slider_apply(item, t, g_cfg);
         clicker_apply_settings(g_cfg.clicker);
         aimbot_apply_settings(g_cfg.aim);
+        jumpreset_apply_settings(g_cfg.jumpReset);
+        smartcrit_apply_settings(g_cfg.smartCrit);
         esp_cfg_publish();   // ESP 滑块拖动期间也发布新值，游戏线程立即可见
         g_menuDirty.store(true, std::memory_order_release);
     } else {
@@ -1298,6 +1405,8 @@ static void menu_mouse_move(int x, int y, bool leftDown) {
             menu_slider_apply(item, t, g_cfg);
             clicker_apply_settings(g_cfg.clicker);
             aimbot_apply_settings(g_cfg.aim);
+            jumpreset_apply_settings(g_cfg.jumpReset);
+            smartcrit_apply_settings(g_cfg.smartCrit);
             esp_cfg_publish();   // ESP 滑块拖动期间也发布新值，游戏线程立即可见
             // 拖动节流：缓存重绘约 60Hz，避免每个 WM_MOUSEMOVE 都整面板重画
             static DWORD lastSliderRender = 0;
@@ -1472,7 +1581,8 @@ static void menu_handle_input(HWND gameHwnd) {
     static bool prevInsert = false, prevUp = false, prevDown = false,
                 prevLeft = false, prevRight = false, prevEnter = false,
                 prevEsc = false, prevTab = false, prevEspKey = false,
-                prevProfileKey = false, prevAimToggleKey = false;
+                prevProfileKey = false, prevAimToggleKey = false, prevKbKey = false,
+                prevSmartCritKey = false;
     static DWORD nextRepeat = 0;
     static int  repeatDir = 0;
 
@@ -1484,6 +1594,8 @@ static void menu_handle_input(HWND gameHwnd) {
         prevInsert = key_down_any(g_cfg.menuKey);
         prevEspKey = key_down_any(g_cfg.espKey);
         prevProfileKey = key_down_any(g_cfg.profileKey);
+        prevKbKey = key_down_any(g_cfg.jumpReset.toggleKey);
+        prevSmartCritKey = key_down_any(g_cfg.smartCrit.toggleKey);
         inputWasFocused = true;
     }
 
@@ -1505,10 +1617,12 @@ static void menu_handle_input(HWND gameHwnd) {
         prevProfileKey = key_down_any(g_cfg.profileKey);
         prevAimToggleKey = key_down_any(g_cfg.aim.toggleKey);
         prevAimKey = key_down_any(g_cfg.aim.triggerKey);
+        prevKbKey = key_down_any(g_cfg.jumpReset.toggleKey);
+        prevSmartCritKey = key_down_any(g_cfg.smartCrit.toggleKey);
         if (key_down_any(VK_ESCAPE)) {
-            g_menuCaptureKey.store(false, std::memory_order_release);
-            g_menuDirty.store(true, std::memory_order_release);
-            esp_log("[menu] 取消热键绑定");
+            // 绑定热键时 Esc 表示清空（vk=0）并立即写回 esp.ini，而不是取消。
+            // prevEsc 已在上方采样为按下，松开前不会关掉菜单。
+            menu_capture_commit(0);
             return;
         }
         for (int vk = 1; vk <= 254; ++vk) {
@@ -1519,6 +1633,8 @@ static void menu_handle_input(HWND gameHwnd) {
                 // 本身在下一帧被当作一次切换边沿。
                 prevAimKey = key_down_any(g_cfg.aim.triggerKey);
                 prevAimToggleKey = key_down_any(g_cfg.aim.toggleKey);
+                prevKbKey = key_down_any(g_cfg.jumpReset.toggleKey);
+                prevSmartCritKey = key_down_any(g_cfg.smartCrit.toggleKey);
                 return;
             }
         }
@@ -1609,6 +1725,36 @@ static void menu_handle_input(HWND gameHwnd) {
     }
     prevAimToggleKey = aimToggleDown;
 
+    // ---- 反击退开关热键 ----
+    bool kbKeyDown = key_down_any(g_cfg.jumpReset.toggleKey);
+    if (kbKeyDown && !prevKbKey && g_cfg.jumpReset.toggleKey != 0) {
+        g_cfg.jumpReset.enabled = !g_cfg.jumpReset.enabled;
+        jumpreset_apply_settings(g_cfg.jumpReset);
+        esp_cfg_publish();
+        config_save(g_cfg);
+        show_toast(g_cfg.jumpReset.enabled ? L"反击退：开" : L"反击退：关",
+                   g_cfg.jumpReset.enabled ? kUiTheme.success : kUiTheme.textMuted);
+        g_menuDirty.store(true, std::memory_order_release);
+        esp_log("[kb] 总开关热键 vk=%d -> %s",
+                g_cfg.jumpReset.toggleKey, g_cfg.jumpReset.enabled ? "开" : "关");
+    }
+    prevKbKey = kbKeyDown;
+
+    // ---- Smart 暴击开关热键 ----
+    bool smartCritKeyDown = key_down_any(g_cfg.smartCrit.toggleKey);
+    if (smartCritKeyDown && !prevSmartCritKey && g_cfg.smartCrit.toggleKey != 0) {
+        g_cfg.smartCrit.enabled = !g_cfg.smartCrit.enabled;
+        smartcrit_apply_settings(g_cfg.smartCrit);
+        esp_cfg_publish();
+        config_save(g_cfg);
+        show_toast(g_cfg.smartCrit.enabled ? L"Smart 暴击：开" : L"Smart 暴击：关",
+                   g_cfg.smartCrit.enabled ? kUiTheme.success : kUiTheme.textMuted);
+        g_menuDirty.store(true, std::memory_order_release);
+        esp_log("[crit] 总开关热键 vk=%d -> %s",
+                g_cfg.smartCrit.toggleKey, g_cfg.smartCrit.enabled ? "开" : "关");
+    }
+    prevSmartCritKey = smartCritKeyDown;
+
     bool insert = key_down_any(g_cfg.menuKey);
     if (insert && !prevInsert) {
         bool next = !g_menuVisible.load(std::memory_order_acquire);
@@ -1676,8 +1822,53 @@ static void menu_handle_input(HWND gameHwnd) {
 }
 
 // ============================================================
-// 菜单离屏绘制（分页 + 标签页 + 悬浮提示条）
+// 菜单离屏绘制（圆角测绘板 + 分页 + 开关胶囊 + 热键芯片）
 // ============================================================
+static void draw_toggle_pill(Overlay& ov, float xRight, float cy, bool on) {
+    const float w = 30.0f, h = 14.0f;
+    const float x1 = xRight - w;
+    const float y1 = cy - h * 0.5f;
+    ov.fillRoundRect(x1, y1, x1 + w, y1 + h, h * 0.5f,
+                     on ? kUiTheme.success : kUiTheme.track, on ? 0.92f : 0.88f);
+    const float knob = on ? (x1 + w - 7.0f) : (x1 + 7.0f);
+    ov.fillCircle(knob, cy, 5.0f, on ? kUiTheme.thumb : kUiTheme.textDim);
+}
+
+static void draw_value_chip(Overlay& ov, float xRight, float cy, const std::wstring& text,
+                            uint32_t fg, uint32_t bg, bool pulse) {
+    const int fontPx = 12;
+    const float tw = ov.measureText(text, fontPx);
+    const float padX = 8.0f;
+    const float h = 16.0f;
+    const float w = tw + padX * 2.0f;
+    const float x1 = xRight - w;
+    const float y1 = cy - h * 0.5f;
+    ov.fillRoundRect(x1, y1, x1 + w, y1 + h, 4.0f, bg, pulse ? 0.95f : 0.82f);
+    ov.drawText(x1 + padX, y1, text, fg, fontPx);
+}
+
+static void draw_wrapped_tip(Overlay& ov, float x, float y, float maxW,
+                             const wchar_t* text, uint32_t col, int px) {
+    if (!text || !*text) return;
+    std::wstring line;
+    float cy = y;
+    int lines = 0;
+    for (const wchar_t* p = text; *p; ++p) {
+        std::wstring next = line;
+        next.push_back(*p);
+        if (ov.measureText(next, px) > maxW && !line.empty()) {
+            ov.drawText(x, cy, line, col, px);
+            cy += (float)px + 3.0f;
+            line.assign(1, *p);
+            if (++lines >= 2) return;
+        } else {
+            line.swap(next);
+        }
+    }
+    if (!line.empty() && lines < 2)
+        ov.drawText(x, cy, line, col, px);
+}
+
 static void draw_menu_panel(Overlay& ov, int panelW, int panelH, const EspConfig& cfg) {
     ClickerSnapshot cs = clicker_snapshot();
     const ClickerSettings& cl = cs.settings;
@@ -1685,7 +1876,6 @@ static void draw_menu_panel(Overlay& ov, int panelW, int panelH, const EspConfig
     int activeProfile = g_activeProfileAtomic.load(std::memory_order_acquire);
 
     const uint32_t colRaised = kUiTheme.surfaceRaised;
-    const uint32_t colBorder = kUiTheme.keylineBright;
     const uint32_t colRule = kUiTheme.keyline;
     const uint32_t colSel = kUiTheme.surfaceSelected;
     const uint32_t colHover = kUiTheme.surfaceHover;
@@ -1697,105 +1887,110 @@ static void draw_menu_panel(Overlay& ov, int panelW, int panelH, const EspConfig
     const uint32_t colTrack = kUiTheme.track;
     const uint32_t colThumb = kUiTheme.thumb;
 
-    // 主面板、标题舱和分页舱分层，左侧信号轨贯穿整块面板。
-    ov.fillRectOpaque(0, 0, (float)panelW, (float)panelH, kUiTheme.surface);
-    ov.fillRectAlpha(0, 0, (float)panelW, (float)kMenuHeaderH, colRaised, 0.92f);
-    ov.fillRectAlpha(0, (float)kMenuHeaderH, (float)panelW,
-                     (float)(kMenuHeaderH + kMenuTabH), colRaised, 0.52f);
-    ov.fillRectOpaque(0, 0, 2.0f, (float)panelH, colAcc);
-    ov.drawLine(0, 0, (float)panelW, 0, colBorder, 1);
-    ov.drawLine(0, (float)kMenuHeaderH, (float)panelW, (float)kMenuHeaderH, colRule, 1);
-    ov.drawLine(0, (float)panelH - 1, (float)panelW, (float)panelH - 1, colBorder, 1);
-    ov.drawLine(0, 0, 0, (float)panelH, colBorder, 1);
-    ov.drawLine((float)panelW - 1, 0, (float)panelW - 1, (float)panelH, colBorder, 1);
+    const float r = (float)kMenuRadius;
+    ov.fillRoundRect(0, 0, (float)panelW, (float)panelH, r, kUiTheme.surface, 1.0f);
+    ov.fillRectAlpha(r, 1.0f, (float)panelW - r, 2.0f, kUiTheme.keylineBright, 0.35f);
 
     int page = g_menuPage.load(std::memory_order_relaxed);
     int cursor = g_menuCursor.load(std::memory_order_relaxed);
     int hover = g_menuHover.load(std::memory_order_relaxed);
     int drag = g_menuDrag.load(std::memory_order_relaxed);
+    const bool capturing = g_menuCaptureKey.load(std::memory_order_acquire);
+    const int captureItem = g_menuCaptureTarget.load(std::memory_order_relaxed);
 
     wchar_t buf[128];
-    ov.fillCircle(11.0f, 12.0f, 3.0f, colAcc);
-    ov.drawText(20, 4, L"MC ESP  /  控制台", colText, 13);
-    swprintf(buf, 128, L"%d CPS  ·  Insert 关闭", cs.realtimeCps);
-    ov.drawText((float)panelW - 12.0f - ov.measureText(buf, 12), 6, buf, colDim, 12);
-    ov.drawLine(8, (float)kMenuHeaderH - 2, (float)panelW - 8, (float)kMenuHeaderH - 2, colBorder, 1);
+    const float compassX = 16.0f, compassY = 15.0f;
+    ov.drawLine(compassX, compassY - 7.0f, compassX, compassY - 3.5f, colAcc, 1);
+    ov.drawLine(compassX, compassY + 3.5f, compassX, compassY + 7.0f, colRule, 1);
+    ov.drawLine(compassX - 7.0f, compassY, compassX - 3.5f, compassY, colRule, 1);
+    ov.drawLine(compassX + 3.5f, compassY, compassX + 7.0f, compassY, colRule, 1);
+    ov.fillCircle(compassX, compassY, 2.2f, colAcc);
 
-    // ---- 标签页 ----
+    ov.drawText(28, 3, L"MC ESP", colText, 14, FW_SEMIBOLD);
+    swprintf(buf, 128, L"%s  ·  方案 %d", kPageNames[page], activeProfile + 1);
+    ov.drawText(28, 17, buf, colDim, 11);
+
+    swprintf(buf, 128, L"%d CPS", cs.realtimeCps);
+    float cpsW = ov.measureText(buf, 12, FW_SEMIBOLD);
+    ov.drawText((float)panelW - 14.0f - cpsW, 7, buf, cs.running ? colOn : colDim, 12, FW_SEMIBOLD);
+
+    ov.drawLine(12, (float)kMenuHeaderH - 1, (float)panelW - 12, (float)kMenuHeaderH - 1, colRule, 1);
+
     for (int i = 0; i < PAGE_COUNT; ++i) {
         int x0 = 0, x1 = 0;
         menu_tab_rect_local(panelW, i, x0, x1);
         const bool selected = i == page;
+        float tw = ov.measureText(kPageNames[i], 13, selected ? FW_SEMIBOLD : FW_NORMAL);
+        ov.drawText(x0 + ((x1 - x0) - tw) * 0.5f, (float)kMenuHeaderH + 4,
+                    kPageNames[i], selected ? colAcc : colDim,
+                    13, selected ? FW_SEMIBOLD : FW_NORMAL);
         if (selected)
-            ov.fillRectAlpha((float)x0 + 1, (float)kMenuHeaderH + 1,
-                             (float)x1 - 1, (float)(kMenuHeaderH + kMenuTabH - 1),
-                             colSel, 0.82f);
-        ov.drawLine((float)x0 + 2.0f, (float)(kMenuHeaderH + kMenuTabH - 1),
-                    (float)x1 - 2.0f, (float)(kMenuHeaderH + kMenuTabH - 1),
-                    selected ? colAcc : colRule, selected ? 2 : 1);
-        float tw = ov.measureText(kPageNames[i], 13);
-        ov.drawText(x0 + ((x1 - x0) - tw) * 0.5f, (float)kMenuHeaderH + 3,
-                    kPageNames[i], selected ? colAcc : colDim, 13);
+            ov.fillRoundRect((float)x0 + 8, (float)(kMenuHeaderH + kMenuTabH - 4),
+                             (float)x1 - 8, (float)(kMenuHeaderH + kMenuTabH - 2),
+                             1.0f, colAcc, 1.0f);
     }
+    ov.drawLine(12, (float)(kMenuHeaderH + kMenuTabH) - 1,
+                (float)panelW - 12, (float)(kMenuHeaderH + kMenuTabH) - 1, colRule, 1);
 
     int rowsTop = kMenuHeaderH + kMenuTabH;
-    std::wstring on = L"开", off = L"关";
+    const float valueRight = (float)panelW - 14.0f;
+    const bool pulseOn = ((GetTickCount() / 400) & 1) != 0;
 
-    // ---- 当前页功能行 ----
     for (int i = 0; i < kPageRowCount[page]; ++i) {
         int item = kPageItems[page][i];
         if (item < 0) continue;
         const MenuItemDef& def = kMenuItemDefs[item];
 
-        const wchar_t* label = def.label;
         std::wstring value;
         uint32_t color = colText;
+        bool toggleOn = false;
+        int hotkeyVk = -1;
         switch (item) {
-        case MI_CLICKER: value = cs.running ? on : off; color = cs.running ? colOn : colOff; break;
-        case MI_ESP: value = g_espEnabled.load() ? on : off; color = g_espEnabled.load() ? colOn : colOff; break;
-        case MI_ESP_KEY: value = clicker_key_name(g_espKeyAtomic.load(std::memory_order_acquire)); color = colAcc; break;
+        case MI_CLICKER: toggleOn = cs.running; break;
+        case MI_ESP: toggleOn = g_espEnabled.load(); break;
+        case MI_ESP_KEY: hotkeyVk = g_espKeyAtomic.load(std::memory_order_acquire); break;
         case MI_PROFILE: swprintf(buf, 128, L"方案 %d", activeProfile + 1); value = buf; color = colAcc; break;
-        case MI_PROFILE_KEY: value = clicker_key_name(g_profileKeyAtomic.load(std::memory_order_acquire)); color = colAcc; break;
-        case MI_LEFT: value = cl.leftEnabled ? on : off; color = cl.leftEnabled ? colOn : colOff; break;
+        case MI_PROFILE_KEY: hotkeyVk = g_profileKeyAtomic.load(std::memory_order_acquire); break;
+        case MI_LEFT: toggleOn = cl.leftEnabled; break;
         case MI_LEFT_CPS: swprintf(buf, 128, L"%.1f", cl.cpsLeft10 / 10.0); value = buf; color = colAcc; break;
-        case MI_LEFT_PRESET: value = L"6/10/15/20/30/40"; color = colAcc; break;
-        case MI_RIGHT: value = cl.rightEnabled ? on : off; color = cl.rightEnabled ? colOn : colOff; break;
+        case MI_LEFT_PRESET: value = L"6 / 10 / 15 / 20 / 30 / 40"; color = colAcc; break;
+        case MI_RIGHT: toggleOn = cl.rightEnabled; break;
         case MI_RIGHT_CPS: swprintf(buf, 128, L"%.1f", cl.cpsRight10 / 10.0); value = buf; color = colAcc; break;
-        case MI_RIGHT_PRESET: value = L"6/10/15/20/30/40"; color = colAcc; break;
-        case MI_KEEP: value = cl.keep ? on : off; color = cl.keep ? colOn : colOff; break;
-        case MI_HOTKEY: value = clicker_key_name(cl.toggleKey); color = colAcc; break;
-        case MI_ATTACK_GATE: value = cl.attackGate ? on : off; color = cl.attackGate ? colOn : colOff; break;
-        case MI_ATTACK_KEY: value = clicker_key_name(cl.attackGateKey); color = colAcc; break;
-        case MI_PLACE_GATE: value = cl.placeGate ? on : off; color = cl.placeGate ? colOn : colOff; break;
-        case MI_PLACE_KEY: value = clicker_key_name(cl.placeGateKey); color = colAcc; break;
-        case MI_CURSOR_GATE: value = cl.cursorGate ? on : off; color = cl.cursorGate ? colOn : colOff; break;
-        case MI_INGAME_GATE: value = cl.inGameGate ? on : off; color = cl.inGameGate ? colOn : colOff; break;
-        case MI_RANDOM: value = cl.randomEnabled ? on : off; color = cl.randomEnabled ? colOn : colOff; break;
-        case MI_RANDOM_RANGE: swprintf(buf, 128, L"±%d CPS", cl.randomRange); value = buf; color = colAcc; break;
+        case MI_RIGHT_PRESET: value = L"6 / 10 / 15 / 20 / 30 / 40"; color = colAcc; break;
+        case MI_KEEP: toggleOn = cl.keep; break;
+        case MI_HOTKEY: hotkeyVk = cl.toggleKey; break;
+        case MI_ATTACK_GATE: toggleOn = cl.attackGate; break;
+        case MI_ATTACK_KEY: hotkeyVk = cl.attackGateKey; break;
+        case MI_PLACE_GATE: toggleOn = cl.placeGate; break;
+        case MI_PLACE_KEY: hotkeyVk = cl.placeGateKey; break;
+        case MI_CURSOR_GATE: toggleOn = cl.cursorGate; break;
+        case MI_INGAME_GATE: toggleOn = cl.inGameGate; break;
+        case MI_RANDOM: toggleOn = cl.randomEnabled; break;
+        case MI_RANDOM_RANGE: swprintf(buf, 128, L"±%d", cl.randomRange); value = buf; color = colAcc; break;
         case MI_HUMAN_MODE: value = kHumanNames[cl.humanizeMode & 3]; color = colAcc; break;
         case MI_HUMAN_LEVEL: swprintf(buf, 128, L"%d / 5", cl.humanizeLevel); value = buf; color = colAcc; break;
         case MI_CPS_MAX: swprintf(buf, 128, L"%d", cl.cpsMax); value = buf; color = colAcc; break;
-        case MI_AUTOSTOP: value = cl.autoStopEnabled ? on : off; color = cl.autoStopEnabled ? colOn : colOff; break;
+        case MI_AUTOSTOP: toggleOn = cl.autoStopEnabled; break;
         case MI_AUTOSTOP_SEC: swprintf(buf, 128, L"%d 秒", cl.autoStopSeconds); value = buf; color = colAcc; break;
-        case MI_ESP_PLAYERS: value = cfg.showPlayers ? on : off; color = cfg.showPlayers ? colOn : colOff; break;
-        case MI_ESP_MOBS: value = cfg.showMobs ? on : off; color = cfg.showMobs ? colOn : colOff; break;
-        case MI_ESP_OTHERS: value = cfg.showOthers ? on : off; color = cfg.showOthers ? colOn : colOff; break;
-        case MI_ESP_BOX3D: value = cfg.box3d ? on : off; color = cfg.box3d ? colOn : colOff; break;
-        case MI_ESP_BOX2D: value = cfg.box2d ? on : off; color = cfg.box2d ? colOn : colOff; break;
-        case MI_ESP_FILL: value = cfg.filledBox ? on : off; color = cfg.filledBox ? colOn : colOff; break;
-        case MI_ESP_NAME: value = cfg.nameTags ? on : off; color = cfg.nameTags ? colOn : colOff; break;
-        case MI_ESP_TRACER: value = cfg.tracer ? on : off; color = cfg.tracer ? colOn : colOff; break;
-        case MI_ESP_TRAJ: value = cfg.showTrajectory ? on : off; color = cfg.showTrajectory ? colOn : colOff; break;
+        case MI_ESP_PLAYERS: toggleOn = cfg.showPlayers; break;
+        case MI_ESP_MOBS: toggleOn = cfg.showMobs; break;
+        case MI_ESP_OTHERS: toggleOn = cfg.showOthers; break;
+        case MI_ESP_BOX3D: toggleOn = cfg.box3d; break;
+        case MI_ESP_BOX2D: toggleOn = cfg.box2d; break;
+        case MI_ESP_FILL: toggleOn = cfg.filledBox; break;
+        case MI_ESP_NAME: toggleOn = cfg.nameTags; break;
+        case MI_ESP_TRACER: toggleOn = cfg.tracer; break;
+        case MI_ESP_TRAJ: toggleOn = cfg.showTrajectory; break;
         case MI_ESP_LINE: swprintf(buf, 128, L"%d px", cfg.lineWidth); value = buf; color = colAcc; break;
         case MI_ESP_DIST: swprintf(buf, 128, L"%d", (int)cfg.maxDistance); value = buf; color = colAcc; break;
         case MI_ESP_TRAJ_TICKS: swprintf(buf, 128, L"%d tick", cfg.trajectoryTicks); value = buf; color = colAcc; break;
-        case MI_AIM: value = cfg.aim.enabled ? on : off; color = cfg.aim.enabled ? colOn : colOff; break;
+        case MI_AIM: toggleOn = cfg.aim.enabled; break;
         case MI_AIM_MODE: value = kAimModeNames[cfg.aim.triggerMode % AIM_TRIGGER_COUNT]; color = colAcc; break;
-        case MI_AIM_KEY: value = clicker_key_name(cfg.aim.triggerKey); color = colAcc; break;
-        case MI_AIM_TOGGLE_KEY: value = clicker_key_name(cfg.aim.toggleKey); color = colAcc; break;
-        case MI_AIM_PLAYERS: value = cfg.aim.aimPlayers ? on : off; color = cfg.aim.aimPlayers ? colOn : colOff; break;
-        case MI_AIM_MOBS: value = cfg.aim.aimMobs ? on : off; color = cfg.aim.aimMobs ? colOn : colOff; break;
-        case MI_AIM_OTHERS: value = cfg.aim.aimOthers ? on : off; color = cfg.aim.aimOthers ? colOn : colOff; break;
+        case MI_AIM_KEY: hotkeyVk = cfg.aim.triggerKey; break;
+        case MI_AIM_TOGGLE_KEY: hotkeyVk = cfg.aim.toggleKey; break;
+        case MI_AIM_PLAYERS: toggleOn = cfg.aim.aimPlayers; break;
+        case MI_AIM_MOBS: toggleOn = cfg.aim.aimMobs; break;
+        case MI_AIM_OTHERS: toggleOn = cfg.aim.aimOthers; break;
         case MI_AIM_PRIORITY: value = kAimPriorityNames[cfg.aim.priority % 3]; color = colAcc; break;
         case MI_AIM_FOV: swprintf(buf, 128, L"%d°", (int)cfg.aim.fov); value = buf; color = colAcc; break;
         case MI_AIM_DIST: swprintf(buf, 128, L"%d", (int)cfg.aim.maxDistance); value = buf; color = colAcc; break;
@@ -1809,65 +2004,125 @@ static void draw_menu_panel(Overlay& ov, int panelW, int panelH, const EspConfig
         case MI_AIM_STABILITY: swprintf(buf, 128, L"%d px", cfg.aim.stability); value = buf; color = colAcc; break;
         case MI_AIM_ASSIST: swprintf(buf, 128, L"%d / 10", cfg.aim.assist); value = buf; color = colAcc; break;
         case MI_AIM_HEIGHT: swprintf(buf, 128, L"%d%%", cfg.aim.aimHeight); value = buf; color = colAcc; break;
-        case MI_AIM_STICKY: value = cfg.aim.sticky ? on : off; color = cfg.aim.sticky ? colOn : colOff; break;
-        case MI_AIM_VISIBLE: value = cfg.aim.visibleOnly ? on : off; color = cfg.aim.visibleOnly ? colOn : colOff; break;
+        case MI_AIM_STICKY: toggleOn = cfg.aim.sticky; break;
+        case MI_AIM_VISIBLE: toggleOn = cfg.aim.visibleOnly; break;
         case MI_AIM_VISUAL: value = kAimVisualNames[cfg.aim.visualMode % 4]; color = colAcc; break;
+        case MI_KB: toggleOn = cfg.jumpReset.enabled; break;
+        case MI_KB_KEY: hotkeyVk = cfg.jumpReset.toggleKey; break;
+        case MI_KB_DELAY: swprintf(buf, 128, L"%d ms", cfg.jumpReset.delayMs); value = buf; color = colAcc; break;
+        case MI_KB_HOLD: swprintf(buf, 128, L"%d ms", cfg.jumpReset.holdMs); value = buf; color = colAcc; break;
+        case MI_KB_WAIT: swprintf(buf, 128, L"%d ms", cfg.jumpReset.maxWaitMs); value = buf; color = colAcc; break;
+        case MI_SC: toggleOn = cfg.smartCrit.enabled; break;
+        case MI_SC_KEY: hotkeyVk = cfg.smartCrit.toggleKey; break;
+        case MI_SC_MODE: value = kSmartCritModeNames[cfg.smartCrit.releaseMode % SMART_CRIT_RELEASE_COUNT]; color = colAcc; break;
+        case MI_SC_TARGET: toggleOn = cfg.smartCrit.requireTarget; break;
+        case MI_SC_KB_ONLY: toggleOn = cfg.smartCrit.afterKnockbackOnly; break;
+        case MI_SC_COOLDOWN: swprintf(buf, 128, L"%d ms", cfg.smartCrit.cooldownMs); value = buf; color = colAcc; break;
+        case MI_SC_RESTORE: swprintf(buf, 128, L"%d ms", cfg.smartCrit.restoreMs); value = buf; color = colAcc; break;
+        case MI_SC_WINDOW: swprintf(buf, 128, L"%d ms", cfg.smartCrit.knockbackWindowMs); value = buf; color = colAcc; break;
         }
 
         float ry = (float)(rowsTop + i * kMenuRowH);
+        const float cy = ry + kMenuRowH * 0.5f;
+        if (menu_row_has_rule(page, i))
+            ov.drawLine(18, ry, (float)panelW - 18, ry, colRule, 1);
+
         if (i == cursor) {
-            ov.fillRectOpaque(3, ry, (float)panelW - 3, ry + kMenuRowH + 1, colSel);
-            ov.fillRectOpaque(3, ry, 5.0f, ry + kMenuRowH + 1, colAcc);
+            ov.fillRectAlpha(8, ry + 1, (float)panelW - 8, ry + kMenuRowH - 1, colSel, 0.88f);
+            ov.fillRoundRect(8, ry + 5, 11, ry + kMenuRowH - 5, 1.4f, colAcc, 1.0f);
         } else if (i == hover || i == drag) {
-            ov.fillRectAlpha(3, ry, (float)panelW - 3, ry + kMenuRowH + 1, colHover, 0.72f);
-            ov.fillRectOpaque(3, ry, 4.0f, ry + kMenuRowH + 1, colRule);
+            ov.fillRectAlpha(8, ry + 1, (float)panelW - 8, ry + kMenuRowH - 1, colHover, 0.70f);
         }
 
-        if (g_menuCaptureKey.load() && g_menuCaptureTarget.load() == item)
-            value = L"按任意键…";
+        const bool rowCapture = capturing && captureItem == item;
+        ov.drawText(16, ry + 1, def.label, i == cursor ? colText : colDim, 13);
 
-        ov.drawText(12, ry, label, i == cursor ? colText : colDim, 13);
         if (menu_is_slider(item)) {
-            ov.drawText(126, ry, value, i == cursor ? colAcc : color, 13);
             int x0 = 0, x1 = 0;
             menu_slider_rect_local(panelW, i, x0, x1);
             float t = menu_slider_norm(item, cfg);
-            float thumbX = x0 + t * (float)(x1 - x0);
-            ov.fillRectAlpha((float)x0, ry + 7, (float)x1, ry + 10, colTrack, 0.92f);
-            ov.fillRectOpaque((float)x0, ry + 7, thumbX, ry + 10, colAcc);
-            ov.fillCircle(thumbX, ry + 8.5f, 3.2f, colThumb);
+            float thumbX = (float)x0 + t * (float)(x1 - x0);
+            const float ty = cy;
+            ov.fillRoundRect((float)x0, ty - 2.0f, (float)x1, ty + 2.0f, 2.0f, colTrack, 0.95f);
+            if (thumbX > (float)x0 + 1.0f)
+                ov.fillRoundRect((float)x0, ty - 2.0f, thumbX, ty + 2.0f, 2.0f, colAcc, 1.0f);
+            ov.fillCircle(thumbX, ty, 4.0f, colThumb);
+            ov.fillCircle(thumbX, ty, 1.6f, colAcc);
+            float vw = ov.measureText(value, 12, FW_SEMIBOLD);
+            ov.drawText(valueRight - vw, ry + 2, value, i == cursor ? colAcc : color, 12, FW_SEMIBOLD);
+        } else if (menu_is_toggle(item)) {
+            draw_toggle_pill(ov, valueRight, cy, toggleOn);
+        } else if (menu_is_hotkey(item) || rowCapture) {
+            std::wstring keyText;
+            uint32_t fg = colAcc, bg = colRaised;
+            bool pulse = false;
+            if (rowCapture) {
+                keyText = pulseOn ? L"按新键 / Esc 清空" : L"按新键绑定";
+                fg = kUiTheme.surface;
+                bg = colAcc;
+                pulse = pulseOn;
+            } else if (hotkeyVk <= 0) {
+                keyText = L"未绑定";
+                fg = colOff;
+                bg = colTrack;
+            } else {
+                keyText = clicker_key_name(hotkeyVk);
+                fg = i == cursor ? colText : colAcc;
+                bg = colRaised;
+            }
+            draw_value_chip(ov, valueRight, cy, keyText, fg, bg, pulse);
         } else {
-            float vw = ov.measureText(value, 13);
-            ov.drawText((float)panelW - 12 - vw, ry, value, i == cursor ? colAcc : color, 13);
+            draw_value_chip(ov, valueRight, cy, value, i == cursor ? colText : color, colRaised, false);
         }
     }
 
-    // ---- 悬浮提示条 ----
-    int tipY = rowsTop + kMenuMaxRows * kMenuRowH + 3;
-    ov.fillRectAlpha(8, (float)tipY, (float)panelW - 8,
-                     (float)(tipY + kMenuTipH - 4), colRaised, 0.92f);
-    ov.fillRectOpaque(8, (float)tipY, 2.0f, (float)(tipY + kMenuTipH - 4), colAcc);
-    ov.drawLine(10, (float)tipY, (float)panelW - 8, (float)tipY, colRule, 1);
+    int tipY = rowsTop + kPageRowCount[page] * kMenuRowH + 2;
+    ov.drawLine(12, (float)tipY, (float)panelW - 12, (float)tipY, colRule, 1);
+    ov.fillRectAlpha(10, (float)tipY + 2, (float)panelW - 10,
+                     (float)(tipY + kMenuTipH - 2), colRaised, 0.55f);
+    ov.fillRoundRect(10, (float)tipY + 6, 12.5f, (float)(tipY + kMenuTipH - 6), 1.0f, colAcc, 1.0f);
+
     DWORD hoverStart = g_menuHoverStartMs.load(std::memory_order_relaxed);
     int tipItem = (hover >= 0) ? menu_item_for_row(hover) : -1;
     bool showTip = tipItem >= 0 && hoverStart != 0 && (int)(GetTickCount() - hoverStart) >= 350;
-    if (showTip) {
-        ov.drawText(14, (float)tipY + 3, kMenuItemDefs[tipItem].label, colAcc, 13);
-        ov.drawText(14, (float)tipY + 20, kMenuItemDefs[tipItem].tip, colText, 12);
+    const float tipTextX = 18.0f;
+    const float tipMaxW = (float)panelW - 32.0f;
+    if (capturing) {
+        ov.drawText(tipTextX, (float)tipY + 6, L"正在绑定快捷键", colAcc, 12, FW_SEMIBOLD);
+        ov.drawText(tipTextX, (float)tipY + 22, L"按下新键立即保存；Esc 清空为未绑定并写回配置", colText, 12);
+    } else if (showTip) {
+        ov.drawText(tipTextX, (float)tipY + 4, kMenuItemDefs[tipItem].label, colAcc, 12, FW_SEMIBOLD);
+        draw_wrapped_tip(ov, tipTextX, (float)tipY + 20, tipMaxW,
+                         kMenuItemDefs[tipItem].tip, colText, 11);
     } else {
-        ov.drawText(14, (float)tipY + 6, L"↑↓ 选择   ←→ 调整   Tab 切页   鼠标: 点击 / 拖拽 / 滚轮", colDim, 12);
-        ov.drawText(14, (float)tipY + 20, L"悬停任意功能 0.35 秒显示说明", colDim, 12);
+        ov.drawText(tipTextX, (float)tipY + 6, L"↑↓ 选择    ←→ 调整    Tab 切页    点击 / 拖拽 / 滚轮", colDim, 12);
+        ov.drawText(tipTextX, (float)tipY + 22, L"热键项按 Enter 后绑定；Esc 清空。悬停显示说明。", colDim, 11);
     }
 
-    int fy = tipY + kMenuTipH - 1;
-    ov.drawLine(8, (float)(fy - 2), (float)panelW - 8, (float)(fy - 2), colRule, 1);
-    swprintf(buf, 128, L"游戏 %s   攻击 %s   放置 %s   连点 %s   自瞄 %s",
-             cs.combatReady ? (cs.inGame ? L"内" : L"外") : L"未就绪",
-             cs.combatReady ? (cs.canAttack ? L"可" : L"否") : L"未就绪",
-             cs.combatReady ? (cs.canPlace ? L"可" : L"否") : L"未就绪",
-             cs.running ? L"开" : L"关",
-             cfg.aim.enabled ? L"开" : L"关");
-    ov.drawText(12, (float)fy, buf, colOff, 12);
+    int fy = tipY + kMenuTipH;
+    ov.drawLine(12, (float)fy, (float)panelW - 12, (float)fy, colRule, 1);
+
+    struct FootChip { const wchar_t* label; const wchar_t* val; uint32_t color; };
+    const wchar_t* gameVal = cs.combatReady ? (cs.inGame ? L"内" : L"外") : L"—";
+    const wchar_t* atkVal = cs.combatReady ? (cs.canAttack ? L"可" : L"否") : L"—";
+    const wchar_t* plcVal = cs.combatReady ? (cs.canPlace ? L"可" : L"否") : L"—";
+    FootChip chips[5] = {
+        { L"游戏", gameVal, cs.combatReady ? (cs.inGame ? colOn : kUiTheme.warning) : colOff },
+        { L"攻击", atkVal, cs.combatReady ? (cs.canAttack ? colOn : kUiTheme.danger) : colOff },
+        { L"放置", plcVal, cs.combatReady ? (cs.canPlace ? colOn : kUiTheme.danger) : colOff },
+        { L"连点", cs.running ? L"开" : L"关", cs.running ? colOn : colOff },
+        { L"自瞄", cfg.aim.enabled ? L"开" : L"关", cfg.aim.enabled ? colOn : colOff },
+    };
+    float fx = 14.0f;
+    const float fcy = (float)fy + (kMenuFooterH - 2) * 0.5f;
+    for (int i = 0; i < 5; ++i) {
+        wchar_t chip[32];
+        swprintf(chip, 32, L"%s %s", chips[i].label, chips[i].val);
+        float tw = ov.measureText(chip, 11);
+        ov.fillCircle(fx + 3.0f, fcy, 2.2f, chips[i].color);
+        ov.drawText(fx + 9.0f, (float)fy + 4, chip, colDim, 11);
+        fx += tw + 22.0f;
+    }
 }
 
 static bool menu_need_render(int w, int h) {
@@ -1893,6 +2148,7 @@ static void render_menu_cache(int w, int h, const EspConfig& cfg) {
     g_menuCache.h = ph;
 
     if (g_overlay.begin_offscreen(pw, ph, g_menuCache.px.data())) {
+        memset(g_menuCache.px.data(), 0, (size_t)pw * ph * sizeof(uint32_t));
         draw_menu_panel(g_overlay, pw, ph, cfg);
         g_overlay.end_offscreen();
         g_menuCache.valid = true;
@@ -1929,26 +2185,19 @@ static void draw_toast(Overlay& ov, int w, int h) {
     }
     if (text.empty()) return;
 
-    const uint32_t colBorder = kUiTheme.keyline;
-    // 事件回调仍传入自定义语义色；缺省颜色使用主题强调色。
     if ((color & 0xFFFFFFu) == 0) color = kUiTheme.accent;
-    float tw = ov.measureText(text, 14);
-    float bw = tw + 28.0f;
-    float bh = 30.0f;
+    float tw = ov.measureText(text, 13);
+    float bw = tw + 32.0f;
+    float bh = 32.0f;
     float x = (float)w - bw - 14.0f;
     float y = (float)h - bh - 14.0f;
     if (x < 8.0f) x = 8.0f;
     if (y < 8.0f) y = 8.0f;
 
-    // 与菜单/HUD 共用深色信息舱；事件色只承担左侧信号轨，
-    // 不再把整圈边框点亮，避免 Toast 抢过游戏画面。
-    ov.fillRectAlpha(x, y, x + bw, y + bh, kUiTheme.surface, 0.94f);
-    ov.fillRectOpaque(x, y, x + 3.0f, y + bh, color);
-    ov.drawLine(x + 3.0f, y, x + bw, y, colBorder, 1);
-    ov.drawLine(x + 3.0f, y + bh, x + bw, y + bh, colBorder, 1);
-    ov.drawLine(x + bw, y, x + bw, y + bh, colBorder, 1);
-    ov.fillCircle(x + 10.0f, y + 15.0f, 2.4f, color);
-    ov.drawText(x + 14.0f, y + 8.0f, text, kUiTheme.text, 14);
+    ov.fillRoundRect(x, y, x + bw, y + bh, 7.0f, kUiTheme.surface, 0.94f);
+    ov.fillRoundRect(x, y + 6.0f, x + 3.0f, y + bh - 6.0f, 1.4f, color, 1.0f);
+    ov.fillCircle(x + 12.0f, y + bh * 0.5f, 2.4f, color);
+    ov.drawText(x + 20.0f, y + 7.0f, text, kUiTheme.text, 13);
 }
 
 // ============================================================
@@ -1963,6 +2212,8 @@ static bool status_bar_wanted() {
     if (g_espEnabled.load(std::memory_order_acquire)) return true;
     if (clicker_snapshot().running) return true;
     if (aimbot_active()) return true;
+    if (jumpreset_enabled()) return true;
+    if (smartcrit_enabled()) return true;
     std::lock_guard<std::mutex> lock(g_dataMutex);
     return g_cam.ok;
 }
@@ -1970,7 +2221,8 @@ static bool status_bar_wanted() {
 static uint64_t status_bar_signature(bool espOn, bool toastActive,
                                      const ClickerSnapshot& cs, int profile,
                                      bool aimEnabled, bool aimActive,
-                                     bool aimHasTarget, bool aimLocked) {
+                                     bool aimHasTarget, bool aimLocked,
+                                     int kbHud, int smartHud) {
     uint64_t h = 1469598103934665603ULL;   // FNV-1a 64bit
     auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
     mix(espOn ? 1ULL : 0ULL);
@@ -1986,6 +2238,8 @@ static uint64_t status_bar_signature(bool espOn, bool toastActive,
     mix(aimActive ? 1ULL : 0ULL);
     mix(aimHasTarget ? 1ULL : 0ULL);
     mix(aimLocked ? 1ULL : 0ULL);
+    mix((uint64_t)(unsigned)kbHud);
+    mix((uint64_t)(unsigned)smartHud);
     return h;
 }
 
@@ -2008,9 +2262,11 @@ static bool status_bar_update(const EspConfig& cfg, bool toastActive) {
     const bool aimActive = aimbot_active();
     const bool aimHasTarget = aimActive && aimbot_has_target();
     const bool aimLocked = aimHasTarget && aimbot_target_locked();
+    const int kbHud = jumpreset_hud_state();
+    const int smartHud = smartcrit_hud_state();
     uint64_t sig = status_bar_signature(espOn, toastActive, cs, profile,
-                                        aimEnabled, aimActive,
-                                        aimHasTarget, aimLocked);
+                                        aimEnabled, aimActive, aimHasTarget,
+                                        aimLocked, kbHud, smartHud);
 
     const uint32_t colOn    = kUiTheme.success; // 已启用
     const uint32_t colOff   = kUiTheme.textMuted; // 已关闭/未就绪
@@ -2053,24 +2309,44 @@ static bool status_bar_update(const EspConfig& cfg, bool toastActive) {
         else                  { aimVal = L"跟随"; aimColor = colAcc; }
     }
 
+    std::wstring kbVal = L"关";
+    uint32_t kbColor = colOff;
+    switch (kbHud) {
+    case 1: kbVal = L"待机"; kbColor = colAmber; break;
+    case 2: kbVal = L"落地"; kbColor = colAmber; break;
+    case 3: kbVal = L"重置"; kbColor = colOn; break;
+    default: break;
+    }
+
+    std::wstring smartVal = L"关";
+    uint32_t smartColor = colOff;
+    switch (smartHud) {
+    case 1: smartVal = L"待机"; smartColor = colAmber; break;
+    case 2: smartVal = L"准备"; smartColor = colAcc; break;
+    case 3: smartVal = L"卡暴"; smartColor = colOn; break;
+    default: break;
+    }
+
     swprintf(buf, 64, L"P%d", profile + 1);
-    HudCell cells[7];
+    HudCell cells[9];
     cells[0] = { L"ESP", espOn ? L"开" : L"关", espOn ? colOn : colOff };
     cells[1] = { L"连点", std::move(clickerVal), clickerColor };
     cells[2] = { L"自瞄", std::move(aimVal), aimColor };
-    cells[3] = { L"攻击", gateText(combatShow, cs.canAttack), gateColor(combatShow, cs.canAttack) };
-    cells[4] = { L"放置", gateText(combatShow, cs.canPlace), gateColor(combatShow, cs.canPlace) };
-    cells[5] = { L"游戏", std::move(gameVal), gameColor };
-    cells[6] = { L"方案", buf, colAcc };
+    cells[3] = { L"击退", std::move(kbVal), kbColor };
+    cells[4] = { L"攻击", gateText(combatShow, cs.canAttack), gateColor(combatShow, cs.canAttack) };
+    cells[5] = { L"放置", gateText(combatShow, cs.canPlace), gateColor(combatShow, cs.canPlace) };
+    cells[6] = { L"游戏", std::move(gameVal), gameColor };
+    cells[7] = { L"暴击", std::move(smartVal), smartColor };
+    cells[8] = { L"方案", buf, colAcc };
 
-    float labelW[7] = {}, valueW[7] = {};
+    float labelW[9] = {}, valueW[9] = {};
     float contentW = 0.0f;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 9; ++i) {
         labelW[i] = g_overlay.measureText(cells[i].label, kHudFont);
         valueW[i] = g_overlay.measureText(cells[i].value, kHudFont);
         contentW += kHudDotD + kHudDotGap + labelW[i] + kHudLabelGap + valueW[i];
     }
-    float panelW = kHudPadX * 2.0f + contentW + kHudCellGap * 6.0f;
+    float panelW = kHudPadX * 2.0f + contentW + kHudCellGap * 8.0f;
     float panelH = kHudBarH;
     int pw = (int)std::ceil(panelW);
     int ph = (int)std::ceil(panelH);
@@ -2092,24 +2368,18 @@ static bool status_bar_update(const EspConfig& cfg, bool toastActive) {
         // 面板：半透明深底 + 左侧状态色条 + 1px 描边
         uint32_t accent = cs.running ? colOn
                         : (espOn ? colAcc
-                                 : (aimActive ? colAcc : (cfg.colHud & 0xFFFFFF)));
-        // HUD 与菜单/Toast 共享 surface/keyline/状态色，保持一套仪表盘语言。
-        g_overlay.fillRectAlpha(0.0f, 0.0f, panelW, panelH,
-                                kUiTheme.surface, 0.90f);
-        g_overlay.fillRectOpaque(0.0f, 0.0f, 2.0f, panelH, accent);
-        g_overlay.fillRectAlpha(2.0f, 0.0f, panelW, 1.0f,
-                                kUiTheme.keylineBright, 0.88f);
-        g_overlay.drawLine(0.0f, panelH - 1.0f, panelW, panelH - 1.0f,
-                           kUiTheme.keyline, 1);
-        g_overlay.drawLine(0.0f, 0.0f, 0.0f, panelH, kUiTheme.keyline, 1);
-        g_overlay.drawLine(panelW - 1.0f, 0.0f, panelW - 1.0f, panelH,
-                           kUiTheme.keyline, 1);
+                                 : (aimActive ? colAcc : kUiTheme.accent));
+        g_overlay.fillRoundRect(0.0f, 0.0f, panelW, panelH, 6.0f,
+                                kUiTheme.surface, 0.92f);
+        g_overlay.fillRoundRect(0.0f, 6.0f, 2.5f, panelH - 6.0f, 1.2f, accent, 1.0f);
+        g_overlay.fillRectAlpha(8.0f, 1.0f, panelW - 8.0f, 2.0f,
+                                kUiTheme.keylineBright, 0.28f);
 
         // 分项：指示灯 + 弱标签 + 高亮值，分项间画细分隔线
         float x = kHudPadX;
         const float cy = panelH * 0.5f;
         const float ty = (panelH - 20.0f) * 0.5f;   // 13px 文本位图约 20px 高，垂直居中
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 9; ++i) {
             const float dotX = x + kHudDotD * 0.5f;
             g_overlay.fillCircle(dotX, cy, 3.4f, kUiTheme.surfaceRaised);
             g_overlay.fillCircle(dotX, cy, 2.1f, cells[i].color);
@@ -2118,7 +2388,7 @@ static bool status_bar_update(const EspConfig& cfg, bool toastActive) {
             const float vx = lx + labelW[i] + kHudLabelGap;
             g_overlay.drawText(vx, ty, cells[i].value, cells[i].color, kHudFont);
             x = vx + valueW[i];
-            if (i < 6) {
+            if (i < 8) {
                 const float dx = x + kHudCellGap * 0.5f;
                 g_overlay.drawLine(dx, 7.0f, dx, panelH - 7.0f, kUiTheme.keyline, 1);
                 x += kHudCellGap;
@@ -2192,14 +2462,14 @@ static void draw_aim_visual(Overlay& ov, int w, int h, const EspConfig& cfg) {
         ov.drawLine(t.sx + 6.0f, t.sy, t.sx + 13.0f, t.sy, col, 1);
         ov.drawLine(t.sx, t.sy - 13.0f, t.sx, t.sy - 6.0f, col, 1);
         ov.drawLine(t.sx, t.sy + 6.0f, t.sx, t.sy + 13.0f, col, 1);
-        ov.fillCircle(t.sx, t.sy, 2.0f, 0x0A0F14);
+        ov.fillCircle(t.sx, t.sy, 2.0f, kUiTheme.surface);
         ov.fillCircle(t.sx, t.sy, 1.0f, col);
     }
     if (cfg.aim.visualMode >= 2) {
         ov.drawLine(cx, cy, t.sx, t.sy, col, 1);
         if (!t.name.empty()) {
             float tw = ov.measureText(t.name, 13);
-            ov.drawText(t.sx - tw * 0.5f, t.sy - 24.0f, t.name, 0xE7EFFB, 13);
+            ov.drawText(t.sx - tw * 0.5f, t.sy - 24.0f, t.name, kUiTheme.text, 13);
         }
         if (t.healthValid) {
             wchar_t hp[24];
@@ -2337,9 +2607,13 @@ void esp_on_swap() {
     bool statusOn = status_bar_wanted();
     // 自瞄触发中：即使 ESP 关闭也要采集实体并计算目标点。
     bool aimActive = aimbot_active();
+    bool kbOn = cfg.jumpReset.enabled;
+    bool smartCritOn = cfg.smartCrit.enabled;
 
-    // 空闲优化：ESP 关、菜单关、连点器关、自瞄关、无 Toast 时，完全不碰 JVM。
-    if (!enabled && !menuOpen && !toastActive && !statusOn && !aimActive) {
+    // 空闲优化：ESP 关、菜单关、连点器关、自瞄关、反击退关、Smart 暴击关、
+    // 无 Toast 时，完全不碰 JVM。
+    if (!enabled && !menuOpen && !toastActive && !statusOn && !aimActive &&
+        !kbOn && !smartCritOn) {
         // 空闲预热：每 1s 尝试一次符号解析。这样第一次按 Insert 打开菜单时
         // JNI 符号早已就绪，不会把解析开销压在开菜单那一帧上。
         if (!jvm_ready()) {
@@ -2356,40 +2630,72 @@ void esp_on_swap() {
     // 首次在此线程解析符号，之后每帧直接复用 JNIEnv
     if (!jvm_hook_begin()) {
         if (aimActive) aimbot_clear_target();
+        if (kbOn) jumpreset_tick(cfg.jumpReset, PlayerInfo{}, true, menuOpen);
+        if (smartCritOn || smartcrit_enabled())
+            smartcrit_tick(cfg.smartCrit, PlayerInfo{}, CombatStatus{}, false, true, menuOpen);
         return;
     }
     // 符号未全部解析成功时跳过本帧，避免用空方法 ID 调用 JNI 崩溃
     if (!jvm_ready()) {
         if (aimActive) aimbot_clear_target();
+        if (kbOn) jumpreset_tick(cfg.jumpReset, PlayerInfo{}, true, menuOpen);
+        if (smartCritOn || smartcrit_enabled())
+            smartcrit_tick(cfg.smartCrit, PlayerInfo{}, CombatStatus{}, false, true, menuOpen);
         return;
     }
 
     CamData cam = jvm_read_camera();
     if (!cam.ok) {
         if (aimActive) aimbot_clear_target();
+        if (kbOn) jumpreset_tick(cfg.jumpReset, PlayerInfo{}, true, menuOpen);
+        if (smartCritOn || smartcrit_enabled())
+            smartcrit_tick(cfg.smartCrit, PlayerInfo{}, CombatStatus{}, false, true, menuOpen);
         return;
     }
+
+    const bool guiBlocksJump = cam.guiOpen;   // 聊天/背包都暂停反击退，不受 keepOnChat 影响
 
     // 聊天界面（按 T 打开）：keepOnChat 配置决定是否仍渲染。
     if (cam.guiOpen && cam.screenIsChat && cfg.keepOnChat)
         cam.guiOpen = false;
 
-    // ---- 连点器门控状态（5ms 节流，与参考 DLL 采样周期一致）----
-    // 菜单打开或连点器运行时读取：门控判定 + 状态栏实时值共用同一采样。
-    {
-        ClickerSnapshot cs = clicker_snapshot();
-        bool needCombat = menuOpen || cs.running;
-        if (needCombat && !cam.guiOpen) {
-            static DWORD lastCombatTick = 0;
-            DWORD nowT = GetTickCount();
-            if ((int)(nowT - lastCombatTick) >= 5) {
-                lastCombatTick = nowT;
-                CombatStatus st = jvm_read_combat_status();
-                clicker_set_combat(st.ok, st.ok && st.inGame,
-                                   st.ok && st.canAttack, st.ok && st.canPlace);
-            }
+    // ---- 连点器 / Smart 暴击共用战斗状态（5ms 节流）----
+    // Smart 暴击只在确实有攻击意图时要求准星状态，避免平时增加 JNI 调用。
+    ClickerSnapshot cs = clicker_snapshot();
+    const bool physicalAttack = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool smartNeedsCombat = smartCritOn && (physicalAttack || cs.running);
+    const bool needCombat = menuOpen || cs.running || smartNeedsCombat;
+    CombatStatus combat{};
+    combat.ok = cs.combatReady;
+    combat.inGame = cs.inGame;
+    combat.canAttack = cs.canAttack;
+    combat.canPlace = cs.canPlace;
+    if (needCombat && !cam.guiOpen) {
+        static DWORD lastCombatTick = 0;
+        DWORD nowT = GetTickCount();
+        if ((int)(nowT - lastCombatTick) >= 5) {
+            lastCombatTick = nowT;
+            combat = jvm_read_combat_status();
+            clicker_set_combat(combat.ok, combat.ok && combat.inGame,
+                               combat.ok && combat.canAttack,
+                               combat.ok && combat.canPlace);
         }
     }
+
+    const bool clickerAttack = cs.running && cs.settings.leftEnabled &&
+                               (cs.settings.keep || physicalAttack) &&
+                               (!cs.settings.attackGate || (combat.ok && combat.canAttack));
+    const bool attackIntent = physicalAttack || clickerAttack;
+
+    PlayerInfo lp{};
+    if (kbOn || smartCritOn) lp = jvm_read_player();
+    if (kbOn)
+        jumpreset_tick(cfg.jumpReset, lp, guiBlocksJump, menuOpen);
+    else
+        jumpreset_tick(cfg.jumpReset, PlayerInfo{}, true, menuOpen);
+    if (smartCritOn || smartcrit_enabled())
+        smartcrit_tick(cfg.smartCrit, lp, combat, attackIntent,
+                       guiBlocksJump, menuOpen);
 
     std::vector<EntityData> entities;
     std::vector<ScreenBox> boxes;
@@ -2619,18 +2925,28 @@ extern "C" __declspec(dllexport) DWORD WINAPI esp_thread_main(LPVOID) {
     esp_cfg_publish();   // 游戏线程从此刻开始只读发布快照
     clicker_apply_settings(g_cfg.clicker);
     aimbot_apply_settings(g_cfg.aim);
+    jumpreset_apply_settings(g_cfg.jumpReset);
     clicker_set_settings_changed_callback(on_clicker_hotkey_changed);
     clicker_set_hotkey_toast_callback(on_clicker_hotkey_toast);
     clicker_set_running(g_cfg.clicker.enabled);
 
     HWND gameHwnd = nullptr;
     for (int i = 0; i < 300; ++i) {
-        if (g_stop) { esp_log("[ESP] 等待窗口期间被停止"); return 1; }
+        if (g_stop) break;
         gameHwnd = find_game_window();
         if (gameHwnd) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (!gameHwnd) { esp_log("[ESP] 等待游戏窗口超时"); return 1; }
+    if (g_stop) {
+        stealth_finalize_module();
+        esp_log("[ESP] 等待窗口期间被停止");
+        return 1;
+    }
+    if (!gameHwnd) {
+        stealth_finalize_module();
+        esp_log("[ESP] 等待游戏窗口超时");
+        return 1;
+    }
     esp_log("[ESP] 找到游戏窗口: %p", gameHwnd);
     g_gameHwnd = gameHwnd;   // 供 SwapBuffers 钩子内投影取屏幕尺寸
 
@@ -2644,10 +2960,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI esp_thread_main(LPVOID) {
 
     // 自瞄线程：独立 250Hz 线程 SendInput 相对移动，不接触 JVM。
     aimbot_start(gameHwnd);
+    jumpreset_start(gameHwnd);
+    smartcrit_start(gameHwnd);
 
     // 安装 SwapBuffers 钩子：在游戏渲染线程内复用已有 JNIEnv 采集实体数据
     // 与连点器门控状态（canAttack / canPlace），不再创建外部消息通道。
     gl_install_hook();
+    // 钩子已装好、宿主已取走导出后再擦 MZ，避免非模块区 PE 扫描。
+    stealth_finalize_module();
 
     // 渲染线程（覆盖层宿主 + Insert 菜单输入）：创建/定位/显隐覆盖层窗口 + 泵消息，
     // 不接触 JVM；绘制由游戏线程在 SwapBuffers 钩子内完成。
@@ -2656,6 +2976,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI esp_thread_main(LPVOID) {
     // 停止：先停自瞄/连点线程，再还原 SwapBuffers 钩子（阻止游戏渲染线程继续进入本模块）
     g_running = false;
     aimbot_stop();
+    jumpreset_stop();
+    smartcrit_stop();
     clicker_stop();
     gl_remove_hook();
     esp_log("[ESP] 线程退出（保留覆盖层窗口，避免卸载期 DestroyWindow 竞态崩溃）");

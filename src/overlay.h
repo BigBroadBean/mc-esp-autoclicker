@@ -55,13 +55,17 @@ public:
     void fillRect(float x1, float y1, float x2, float y2, uint32_t rgb);
     void fillRectAlpha(float x1, float y1, float x2, float y2, uint32_t rgb, float alpha);
     void fillRectOpaque(float x1, float y1, float x2, float y2, uint32_t rgb);
+    // 圆角矩形（软件 SDF，边沿 1px 抗锯齿）。菜单舱 / 开关胶囊 / 热键芯片用。
+    void fillRoundRect(float x1, float y1, float x2, float y2, float r,
+                       uint32_t rgb, float alpha);
     // 填充凸/凹多边形（n 个顶点），50% 半透明（source-over 预乘 alpha）。
     // 用于 3D 落点方块 6 个面的平面渲染。
     void fillPoly(const float* xs, const float* ys, int n, uint32_t rgb, float alpha);
     // 抗锯齿实心圆（状态指示灯用）。
     void fillCircle(float cx, float cy, float r, uint32_t rgb);
-    void drawText(float x, float y, const std::wstring& text, uint32_t rgb, int px);
-    float measureText(const std::wstring& text, int px);
+    void drawText(float x, float y, const std::wstring& text, uint32_t rgb, int px,
+                  int weight = FW_NORMAL);
+    float measureText(const std::wstring& text, int px, int weight = FW_NORMAL);
 
     // ---- 离屏渲染（菜单缓存用） ----
     // 临时把绘制目标切到外部像素缓冲。结束前必须调用 end_offscreen。
@@ -77,8 +81,8 @@ private:
     }
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     HPEN getPen(uint32_t rgb, int width);
-    bool ensureFont(int px);
-    const TextBitmap* getTextBitmap(const std::wstring& text, uint32_t rgb, int px);
+    HFONT getFont(int px, int weight);
+    const TextBitmap* getTextBitmap(const std::wstring& text, uint32_t rgb, int px, int weight);
 
     HWND     m_hwnd  = nullptr;
     HDC      m_memDc = nullptr;
@@ -90,8 +94,9 @@ private:
     int      m_offscreenSavedW = 0, m_offscreenSavedH = 0;
     int      m_lastX = 0, m_lastY = 0;   // 覆盖层窗口上次的屏幕位置（顶层窗口用屏幕坐标）
     HGDIOBJ  m_oldBmp = nullptr;
-    HFONT    m_font  = nullptr;
-    int      m_fontPx = 0;
+    struct FontSlot { HFONT h = nullptr; int px = 0; int weight = 0; };
+    FontSlot m_fonts[6];
+    int      m_fontN = 0;
     std::unordered_map<uint64_t, HPEN>   m_pens;      // 按 (颜色,线宽) 缓存画笔，跨帧复用（destroy 时统一释放）
     std::unordered_map<std::wstring, float> m_textCache; // 文本宽度缓存，跨帧复用
     std::unordered_map<uint64_t, TextBitmap> m_textBmps; // 预渲染文本位图缓存（destroy 时统一释放）

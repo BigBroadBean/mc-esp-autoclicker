@@ -5,9 +5,26 @@
 #include "overlay.h"
 #include <emmintrin.h>  // SSE2
 #include <cmath>
+#include <cstring>
+#include <cwchar>
 
-// 窗口类名用 GUID 风格随机串，避免被识别为已知覆盖层类名
-static const wchar_t* kCls = L"{D3E74A7B-8E2C-4B2F-9A1C-6F2B3C4D5E6F}";
+// 窗口类名每次进程启动生成 GUID 风格串，避免固定类名被窗口扫描命中。
+static wchar_t g_overlayCls[64];
+static const wchar_t* overlay_class_name() {
+    if (!g_overlayCls[0]) {
+        DWORD a = GetTickCount() ^ GetCurrentProcessId();
+        DWORD b = (DWORD)(uintptr_t)&g_overlayCls;
+        swprintf(g_overlayCls, 64,
+                 L"{%08lX-%04X-%04X-%04X-%08lX%04X}",
+                 a,
+                 (unsigned)((b >> 16) & 0xFFFF),
+                 (unsigned)(0x4000 | (b & 0x0FFF)),
+                 (unsigned)(0x8000 | ((a >> 8) & 0x3FFF)),
+                 a ^ b,
+                 (unsigned)(b & 0xFFFF));
+    }
+    return g_overlayCls;
+}
 
 // 防截图核心：把覆盖层从所有截图 API 中排除，确保游戏 mod 截图上传服务器
 // 时看不到 ESP 内容。
@@ -50,10 +67,11 @@ bool Overlay::create(HWND gameHwnd) {
     if (m_hwnd) return true;
     if (!gameHwnd || !IsWindow(gameHwnd)) return false;
 
+    const wchar_t* cls = overlay_class_name();
     WNDCLASSW wc{};
     wc.lpfnWndProc = Overlay::WndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = kCls;
+    wc.hInstance = GetModuleHandleW(nullptr);   // javaw.exe，避免窗口模块名指向本 DLL
+    wc.lpszClassName = cls;
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return false;
 
@@ -66,7 +84,7 @@ bool Overlay::create(HWND gameHwnd) {
     //  - WS_EX_TOOLWINDOW：不出现在任务栏/Alt-Tab。
     m_hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        kCls, L"", WS_POPUP, 0, 0, 8, 8, gameHwnd, nullptr, wc.hInstance, nullptr);
+        cls, L"", WS_POPUP, 0, 0, 8, 8, gameHwnd, nullptr, wc.hInstance, nullptr);
     if (!m_hwnd) { esp_log("[overlay] CreateWindowExW 失败 %lu", GetLastError()); return false; }
     SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
 
@@ -87,7 +105,11 @@ void Overlay::destroy() {
     if (m_dib) { DeleteObject(m_dib); m_dib = nullptr; }
     if (m_memDc) { DeleteDC(m_memDc); m_memDc = nullptr; }
     if (m_scratchDc) { DeleteDC(m_scratchDc); m_scratchDc = nullptr; }
-    if (m_font) { DeleteObject(m_font); m_font = nullptr; }
+    for (int i = 0; i < m_fontN; ++i) {
+        if (m_fonts[i].h) DeleteObject(m_fonts[i].h);
+        m_fonts[i] = {};
+    }
+    m_fontN = 0;
     for (auto& kv : m_pens) DeleteObject(kv.second);
     m_pens.clear();
     m_textBmps.clear();
@@ -432,6 +454,57 @@ void Overlay::fillRectOpaque(float x1, float y1, float x2, float y2, uint32_t rg
     fillRectAlpha(x1, y1, x2, y2, rgb, 1.0f);
 }
 
+void Overlay::fillRoundRect(float x1, float y1, float x2, float y2, float r,
+                            uint32_t rgb, float alpha) {
+    if (!m_pixels || alpha <= 0.0f) return;
+    if (alpha > 1.0f) alpha = 1.0f;
+    if (x2 < x1) std::swap(x1, x2);
+    if (y2 < y1) std::swap(y1, y2);
+    const float rw = x2 - x1, rh = y2 - y1;
+    if (rw <= 0.0f || rh <= 0.0f) return;
+    if (r < 0.0f) r = 0.0f;
+    const float maxr = (std::min)(rw, rh) * 0.5f;
+    if (r > maxr) r = maxr;
+    if (r < 0.5f) {
+        fillRectAlpha(x1, y1, x2, y2, rgb, alpha);
+        return;
+    }
+
+    const float cx = (x1 + x2) * 0.5f;
+    const float cy = (y1 + y2) * 0.5f;
+    const float irx = rw * 0.5f - r;
+    const float iry = rh * 0.5f - r;
+
+    int innerx0 = (int)std::ceil(cx - irx);
+    int innery0 = (int)std::ceil(cy - iry);
+    int innerx1 = (int)std::floor(cx + irx);
+    int innery1 = (int)std::floor(cy + iry);
+    if (innerx1 > innerx0 && innery1 > innery0)
+        fillRectAlpha((float)innerx0, (float)innery0, (float)innerx1, (float)innery1, rgb, alpha);
+
+    int ix0 = std::max(0, (int)std::floor(x1));
+    int iy0 = std::max(0, (int)std::floor(y1));
+    int ix1 = std::min(m_w, (int)std::ceil(x2));
+    int iy1 = std::min(m_h, (int)std::ceil(y2));
+    for (int y = iy0; y < iy1; ++y) {
+        const bool innerRow = y >= innery0 && y < innery1;
+        for (int x = ix0; x < ix1; ++x) {
+            if (innerRow && x >= innerx0 && x < innerx1) continue;
+            float dx = std::fabs((x + 0.5f) - cx) - irx;
+            float dy = std::fabs((y + 0.5f) - cy) - iry;
+            float ox = dx > 0.0f ? dx : 0.0f;
+            float oy = dy > 0.0f ? dy : 0.0f;
+            float sd = (dx > dy ? dx : dy);
+            if (sd > 0.0f) sd = 0.0f;
+            sd += std::sqrt(ox * ox + oy * oy) - r;
+            float cover = 0.5f - sd;
+            if (cover <= 0.0f) continue;
+            if (cover > 1.0f) cover = 1.0f;
+            aa_plot(m_pixels, m_w, m_h, x, y, cover, rgb, alpha);
+        }
+    }
+}
+
 // 多边形扫描线填充（软件，source-over 预乘 alpha）。
 // 对每个扫描线 y 求与各边的交点，排序后成对填充；支持凸/凹、任意走向的多边形。
 void Overlay::fillPoly(const float* xs, const float* ys, int n, uint32_t rgb, float alpha) {
@@ -487,33 +560,49 @@ void Overlay::fillPoly(const float* xs, const float* ys, int n, uint32_t rgb, fl
     }
 }
 
-bool Overlay::ensureFont(int px) {
-    if (!m_memDc) return false;
-    if (m_font && m_fontPx == px) return true;
-    if (m_font) { DeleteObject(m_font); m_font = nullptr; }
-    m_textBmps.clear();   // 字号变化时旧字号位图全部作废
-    m_font = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    m_fontPx = px;
-    return m_font != nullptr;
+HFONT Overlay::getFont(int px, int weight) {
+    if (px < 8) px = 8;
+    if (weight <= 0) weight = FW_NORMAL;
+    for (int i = 0; i < m_fontN; ++i) {
+        if (m_fonts[i].px == px && m_fonts[i].weight == weight && m_fonts[i].h)
+            return m_fonts[i].h;
+    }
+    LOGFONTW lf{};
+    lf.lfHeight = -px;
+    lf.lfWeight = weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lf.lfOutPrecision = OUT_DEFAULT_PRECIS;
+    lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
+    lf.lfPitchAndFamily = DEFAULT_PITCH;
+    wcscpy(lf.lfFaceName, L"Microsoft YaHei UI");
+    HFONT h = CreateFontIndirectW(&lf);
+    if (!h) return nullptr;
+    if (m_fontN >= 6) {
+        if (m_fonts[0].h) DeleteObject(m_fonts[0].h);
+        for (int i = 0; i < 5; ++i) m_fonts[i] = m_fonts[i + 1];
+        m_fontN = 5;
+    }
+    m_fonts[m_fontN++] = { h, px, weight };
+    return h;
 }
 
 // 预渲染文本位图：每 (文本,颜色,字号) 只离屏渲染一次（含深色描边），
 // 之后每帧直接整块拷贝，避免每帧上千次 TextOutW(ClearType) 成为瓶颈。
-const Overlay::TextBitmap* Overlay::getTextBitmap(const std::wstring& text, uint32_t rgb, int px) {
-    if (!m_scratchDc || text.empty() || !ensureFont(px)) return nullptr;
+const Overlay::TextBitmap* Overlay::getTextBitmap(const std::wstring& text, uint32_t rgb, int px, int weight) {
+    HFONT font = getFont(px, weight);
+    if (!m_scratchDc || text.empty() || !font) return nullptr;
     int n = (int)text.size();
 
-    // key = hash(px, color, text)
-    uint64_t key = ((uint64_t)(uint32_t)px << 48) ^ ((uint64_t)rgb << 16);
+    // key = hash(px, weight, color, text)
+    uint64_t key = ((uint64_t)(uint32_t)px << 48) ^ ((uint64_t)(uint32_t)weight << 32) ^ ((uint64_t)rgb << 16);
     uint64_t h = 1469598103934665603ULL;
     for (wchar_t c : text) { h ^= (uint64_t)c; h *= 1099511628211ULL; }
     key ^= h;
     auto it = m_textBmps.find(key);
     if (it != m_textBmps.end()) return &it->second;
 
-    SelectObject(m_scratchDc, m_font);
+    SelectObject(m_scratchDc, font);
     SIZE sz{};
     GetTextExtentPoint32W(m_scratchDc, text.c_str(), n, &sz);
     int tw = sz.cx + 4;                                  // 左右描边边距
@@ -533,13 +622,17 @@ const Overlay::TextBitmap* Overlay::getTextBitmap(const std::wstring& text, uint
     HGDIOBJ old = SelectObject(m_scratchDc, tmp);
     memset(bits, 0, (size_t)tw * th * 4);
     SetBkMode(m_scratchDc, TRANSPARENT);
-    SetTextColor(m_scratchDc, RGB(25, 25, 25));          // 深色描边（8 方向 1px）
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            TextOutW(m_scratchDc, 2 + dx, 2 + dy, text.c_str(), n);
-        }
-    SetTextColor(m_scratchDc, toColorRef(rgb));          // 主色
+    // 13px 以上 8 向描边，叠在游戏画面上可读；12px 只用十字四向，避免发糊。
+    SetTextColor(m_scratchDc, RGB(18, 18, 16));
+    if (px >= 12) {
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                if (px < 13 && dx != 0 && dy != 0) continue;
+                TextOutW(m_scratchDc, 2 + dx, 2 + dy, text.c_str(), n);
+            }
+    }
+    SetTextColor(m_scratchDc, toColorRef(rgb));
     TextOutW(m_scratchDc, 2, 2, text.c_str(), n);
     SelectObject(m_scratchDc, old);
 
@@ -566,8 +659,8 @@ const Overlay::TextBitmap* Overlay::getTextBitmap(const std::wstring& text, uint
     return &nit->second;
 }
 
-void Overlay::drawText(float x, float y, const std::wstring& text, uint32_t rgb, int px) {
-    const TextBitmap* tb = getTextBitmap(text, rgb, px);
+void Overlay::drawText(float x, float y, const std::wstring& text, uint32_t rgb, int px, int weight) {
+    const TextBitmap* tb = getTextBitmap(text, rgb, px, weight);
     if (!tb || !m_pixels) return;
     int x0 = (int)x, y0 = (int)y;
     if (x0 >= m_w || y0 >= m_h) return;
@@ -585,18 +678,21 @@ void Overlay::drawText(float x, float y, const std::wstring& text, uint32_t rgb,
     }
 }
 
-float Overlay::measureText(const std::wstring& text, int px) {
+float Overlay::measureText(const std::wstring& text, int px, int weight) {
     if (!m_memDc || text.empty()) return 0;
-    // 名字宽度缓存（同一帧内重复测量不重算）
-    auto it = m_textCache.find(text);
+    wchar_t keyBuf[32];
+    swprintf(keyBuf, 32, L"%d/%d/", px, weight);
+    std::wstring key = keyBuf;
+    key += text;
+    auto it = m_textCache.find(key);
     if (it != m_textCache.end()) return it->second;
-    if (!ensureFont(px)) return 0;
-    SelectObject(m_memDc, m_font);
+    HFONT font = getFont(px, weight);
+    if (!font) return 0;
+    SelectObject(m_memDc, font);
     SIZE s{};
     GetTextExtentPoint32W(m_memDc, text.c_str(), (int)text.size(), &s);
     float w = (float)s.cx;
-    m_textCache.emplace(text, w);
-    // 宽度缓存容量上限：超出 512 项清空（重算一次 GetTextExtentPoint32 成本极低）
+    m_textCache.emplace(std::move(key), w);
     if (m_textCache.size() > 512) m_textCache.clear();
     return w;
 }

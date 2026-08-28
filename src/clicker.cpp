@@ -139,7 +139,7 @@ void clicker_set_combat(bool ready, bool inGame, bool canAttack, bool canPlace) 
 
 std::wstring clicker_key_name(int vk) {
     switch (vk) {
-    case 0:             return L"无";
+    case 0:             return L"未绑定";
     case VK_LBUTTON:    return L"鼠标左键";
     case VK_RBUTTON:    return L"鼠标右键";
     case VK_MBUTTON:    return L"鼠标中键";

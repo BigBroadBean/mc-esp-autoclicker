@@ -6,7 +6,7 @@
 //    1. 自动查找 Minecraft (java.exe/javaw.exe) 进程；
 //    2. 把内嵌 DLL 解包到 %TEMP%；
 //    3. 通过命名内存映射把【数据目录】告诉 DLL（默认 %APPDATA%\mc_esp）；
-//    4. CreateRemoteThread + LoadLibraryW 注入；
+//    4. 远程桩 + RtlUserThreadStart 伪装线程起点后 LoadLibraryW；
 //    5. 注入完成后删除临时 DLL。
 //
 //  用法:
@@ -19,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
+#include <shellapi.h>
 
 #include <cstdarg>
 #include <cstdint>
@@ -30,6 +31,38 @@
 #include "payload.h"   // g_payloadDll / g_payloadDllSize（build.bat 生成）
 
 static const wchar_t* kTitleSub = L"Minecraft";
+static void PrintW(const wchar_t* fmt, ...);
+static wchar_t g_loaderLogPath[MAX_PATH * 2] = {};
+static wchar_t g_bootLogPath[MAX_PATH * 2] = {};
+
+static void LLogTo(const wchar_t* path, const char* utf8, int n8) {
+    if (!path || !path[0] || n8 <= 0) return;
+    HANDLE h = CreateFileW(path, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(h, 0, nullptr, FILE_END);
+    DWORD wr = 0;
+    WriteFile(h, utf8, (DWORD)n8, &wr, nullptr);
+    CloseHandle(h);
+}
+
+static void LLog(const wchar_t* fmt, ...) {
+    wchar_t wbuf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vswprintf(wbuf, 1023, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    PrintW(L"%ls", wbuf);
+    char utf8[4096];
+    int n8 = WideCharToMultiByte(CP_UTF8, 0, wbuf, n, utf8, sizeof(utf8) - 2, nullptr, nullptr);
+    if (n8 <= 0) return;
+    utf8[n8++] = '\r'; utf8[n8++] = '\n';
+    LLogTo(g_bootLogPath, utf8, n8);
+    if (g_loaderLogPath[0] && _wcsicmp(g_loaderLogPath, g_bootLogPath) != 0)
+        LLogTo(g_loaderLogPath, utf8, n8);
+}
 
 // ------------------------------------------------------------
 // 控制台输出（WriteConsoleW，保证中文/宽路径不乱码）
@@ -207,7 +240,7 @@ static void CleanupStalePayloads() {
     wchar_t pattern[MAX_PATH] = {};
     DWORD tn = GetTempPathW(MAX_PATH, pattern);
     if (tn == 0 || tn >= MAX_PATH - 16) return;
-    wcscat(pattern, L"mc_esp_payload_*.dll");
+    wcscat(pattern, L"~DF????????.dll");
 
     WIN32_FIND_DATAW fd = {};
     HANDLE h = FindFirstFileW(pattern, &fd);
@@ -236,15 +269,17 @@ static bool ExtractPayload(wchar_t* out, size_t cap) {
         return false;
     }
     wchar_t name[64];
-    swprintf(name, 64, L"mc_esp_payload_%08lX.dll",
-             (unsigned long)(GetTickCount() ^ GetCurrentProcessId()));
+    swprintf(name, 64, L"~DF%08lX.dll",
+             (unsigned long)(GetTickCount() ^ GetCurrentProcessId() ^ 0xA5A5A5A5u));
     wcscpy(out, temp);
     wcscat(out, name);
     if (wcslen(out) >= cap) { PrintW(L"[!] 临时路径过长"); return false; }
 
-    HANDLE h = CreateFileW(out, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+    HANDLE h = CreateFileW(out, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_HIDDEN |
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         PrintW(L"[!] 创建临时 DLL 失败，错误码 %lu", GetLastError());
         return false;
@@ -269,7 +304,7 @@ static bool PublishDataDir(DWORD pid, const wchar_t* dir,
                              HANDLE& map, void*& view) {
     map = nullptr; view = nullptr;
     wchar_t name[96];
-    swprintf(name, 96, L"Local\\mc_esp_dir_%lu", pid);
+    swprintf(name, 96, L"Local\\SessionMeta_%lu", pid);
 
     const DWORD size = 4096;
     map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
@@ -295,54 +330,260 @@ static void CloseDataDir(HANDLE& map, void*& view) {
     if (map) { CloseHandle(map); map = nullptr; }
 }
 
-// ------------------------------------------------------------
-// 注入: CreateRemoteThread + LoadLibraryW
-// ------------------------------------------------------------
-static bool InjectDllW(DWORD pid, const wchar_t* dllPath, const wchar_t* dataDir) {
-    HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-                                  PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-                              FALSE, pid);
-    if (!proc) {
-        PrintW(L"[!] OpenProcess(%lu) 失败，错误码 %lu", pid, GetLastError());
-        PrintW(L"    请确认游戏正在运行；如仍失败，尝试以管理员身份运行 mc_esp.exe。");
-        return false;
+static void HideThreadFromDebugger(HANDLE h) {
+    using Fn = LONG (WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    static Fn NtSet = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        NtSet = (Fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationThread");
+    }
+    if (h && NtSet) NtSet(h, 0x11, nullptr, 0);
+}
+
+static LPTHREAD_START_ROUTINE RtlUserThreadStartAddr() {
+    return (LPTHREAD_START_ROUTINE)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlUserThreadStart");
+}
+
+static DWORD IntegrityRidOf(HANDLE proc) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return 0;
+    BYTE buf[256];
+    DWORD n = 0, rid = 0;
+    if (GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof(buf), &n)) {
+        auto* til = (TOKEN_MANDATORY_LABEL*)buf;
+        rid = *GetSidSubAuthority(til->Label.Sid,
+            (DWORD)(*GetSidSubAuthorityCount(til->Label.Sid) - 1));
+    }
+    CloseHandle(tok);
+    return rid;
+}
+
+static DWORD IntegrityRidOfPid(DWORD pid) {
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return 0;
+    DWORD rid = IntegrityRidOf(proc);
+    CloseHandle(proc);
+    return rid;
+}
+
+static DWORD SelfIntegrityRid() {
+    return IntegrityRidOf(GetCurrentProcess());
+}
+
+static bool SelfDir(wchar_t* out, size_t cap) {
+    if (!GetModuleFileNameW(nullptr, out, (DWORD)cap)) return false;
+    wchar_t* slash = wcsrchr(out, L'\\');
+    if (slash) *(slash + 1) = L'\0';
+    return true;
+}
+
+static bool ElevateJobPath(wchar_t* out, size_t cap) {
+    if (!SelfDir(out, cap)) return false;
+    if (wcslen(out) + 12 >= cap) return false;
+    wcscat(out, L"elevate.job");
+    return true;
+}
+
+static bool WriteUtf8File(const wchar_t* path, const char* utf8) {
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, utf8, (DWORD)strlen(utf8), &wr, nullptr);
+    CloseHandle(h);
+    return ok != 0;
+}
+
+static bool WideToUtf8Buf(const wchar_t* w, char* out, size_t cap) {
+    if (!w || !w[0]) { if (cap) out[0] = 0; return true; }
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, nullptr, nullptr);
+    return n > 0;
+}
+
+// ShellExecute runas 会拆掉路径（\ 被吃、/ 当开关、| 当管道）。
+// 路径改写到注入器同目录 elevate.job，命令行只保留 -pid / -job。
+static bool WriteElevateJob(DWORD pid, const wchar_t* dataDir, const wchar_t* dllPath) {
+    wchar_t path[MAX_PATH * 2] = {};
+    if (!ElevateJobPath(path, MAX_PATH * 2)) return false;
+    char dllU8[MAX_PATH * 4] = {};
+    char dirU8[MAX_PATH * 4] = {};
+    WideToUtf8Buf(dllPath, dllU8, sizeof(dllU8));
+    wchar_t dirTrim[MAX_PATH * 2] = {};
+    if (dataDir && dataDir[0]) {
+        wcscpy(dirTrim, dataDir);
+        size_t n = wcslen(dirTrim);
+        if (n && (dirTrim[n - 1] == L'\\' || dirTrim[n - 1] == L'/'))
+            dirTrim[n - 1] = 0;
+        WideToUtf8Buf(dirTrim, dirU8, sizeof(dirU8));
+    }
+    char body[MAX_PATH * 8] = {};
+    snprintf(body, sizeof(body), "pid=%lu\ndll=%s\ndir=%s\n", pid, dllU8, dirU8);
+    return WriteUtf8File(path, body);
+}
+
+static bool ReadElevateJob(DWORD expectPid, wchar_t* dataDir, size_t dataCap,
+                           wchar_t* dllPath, size_t dllCap) {
+    wchar_t path[MAX_PATH * 2] = {};
+    if (!ElevateJobPath(path, MAX_PATH * 2)) return false;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char body[MAX_PATH * 8] = {};
+    DWORD rd = 0;
+    ReadFile(h, body, sizeof(body) - 1, &rd, nullptr);
+    CloseHandle(h);
+    DWORD filePid = 0;
+    char dllU8[MAX_PATH * 4] = {};
+    char dirU8[MAX_PATH * 4] = {};
+    for (char* line = body; line && *line; ) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (line[0] && line[strlen(line) - 1] == '\r') line[strlen(line) - 1] = 0;
+        if (strncmp(line, "pid=", 4) == 0) filePid = strtoul(line + 4, nullptr, 10);
+        else if (strncmp(line, "dll=", 4) == 0) strncpy(dllU8, line + 4, sizeof(dllU8) - 1);
+        else if (strncmp(line, "dir=", 4) == 0) strncpy(dirU8, line + 4, sizeof(dirU8) - 1);
+        line = nl ? nl + 1 : nullptr;
+    }
+    if (expectPid && filePid && expectPid != filePid) return false;
+    if (dllU8[0])
+        MultiByteToWideChar(CP_UTF8, 0, dllU8, -1, dllPath, (int)dllCap);
+    if (dirU8[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, dirU8, -1, dataDir, (int)dataCap);
+        AppendSep(dataDir);
+    }
+    return dllPath[0] || dataDir[0];
+}
+
+static bool RelaunchElevated(DWORD pid, const wchar_t* dataDir, const wchar_t* dllPath) {
+    wchar_t exe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
+
+    wchar_t params[64] = {};
+    if (dllPath && dllPath[0]) {
+        if (!WriteElevateJob(pid, dataDir, dllPath)) {
+            PrintW(L"[!] 写提升作业文件失败");
+            return false;
+        }
+        swprintf(params, 64, L"-pid %lu -job", pid);
+    } else {
+        swprintf(params, 64, L"-pid %lu", pid);
     }
 
+    PrintW(L"[*] 游戏进程完整性高于本进程（通常是网易启动器被提权启动）。");
+    PrintW(L"[*] 普通进程无法写入管理员进程；正在请求一次同等权限（系统确认框）。");
+    PrintW(L"[*] 平时游戏不是管理员时不会弹这个框。");
+
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.hwnd = GetConsoleWindow();
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe;
+    sei.lpParameters = params;
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_CANCELLED)
+            PrintW(L"[!] 已取消权限确认，无法注入当前这个已提权的游戏进程。");
+        else
+            PrintW(L"[!] 请求同等权限失败，错误码 %lu", err);
+        return false;
+    }
+    if (!sei.hProcess) {
+        PrintW(L"[!] 未拿到提升后的进程句柄。请看屏幕上的系统确认框，选择“是”。");
+        return false;
+    }
+    PrintW(L"[*] 已弹出系统确认框，请选择“是” ...");
+    WaitForSingleObject(sei.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(sei.hProcess, &code);
+    CloseHandle(sei.hProcess);
+    ExitProcess(code);
+    return true;
+}
+
+struct TidCtx { DWORD pid; DWORD tid; HWND hwnd; };
+
+static BOOL CALLBACK FindTidProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = (TidCtx*)lp;
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid || !IsWindowVisible(hwnd)) return TRUE;
+    wchar_t cls[128] = {};
+    GetClassNameW(hwnd, cls, 128);
+    const bool prefer = wcsstr(cls, L"GLFW") || wcsstr(cls, L"LWJGL") ||
+                        wcsstr(cls, L"SunAwt");
+    if (prefer) {
+        ctx->tid = tid;
+        ctx->hwnd = hwnd;
+        return FALSE;
+    }
+    if (!ctx->tid) {
+        ctx->tid = tid;
+        ctx->hwnd = hwnd;
+    }
+    return TRUE;
+}
+
+// 不需要 OpenProcess：让系统把 DLL 映射进目标 GUI 线程（同完整性时可用）。
+static bool InjectViaWindowHook(DWORD pid, const wchar_t* dllPath) {
+    TidCtx ctx = {pid, 0, nullptr};
+    EnumWindows(FindTidProc, (LPARAM)&ctx);
+    if (!ctx.tid) {
+        PrintW(L"[!] 找不到游戏窗口线程，无法使用消息钩子注入");
+        return false;
+    }
+    HMODULE local = LoadLibraryW(dllPath);
+    if (!local) {
+        PrintW(L"[!] 本地加载模块失败，错误码 %lu", GetLastError());
+        return false;
+    }
+    auto hookProc = (HOOKPROC)GetProcAddress(local, "EspMsgHook");
+    if (!hookProc) {
+        PrintW(L"[!] 模块没有 EspMsgHook 导出");
+        FreeLibrary(local);
+        return false;
+    }
+    HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, hookProc, local, ctx.tid);
+    if (!hook) {
+        PrintW(L"[!] SetWindowsHookEx 失败，错误码 %lu", GetLastError());
+        FreeLibrary(local);
+        return false;
+    }
+    PrintW(L"[*] 已安装消息钩子（tid=%lu），等待游戏线程加载模块 ...", ctx.tid);
+    if (ctx.hwnd) PostMessageW(ctx.hwnd, WM_NULL, 0, 0);
+    PostThreadMessageW(ctx.tid, WM_NULL, 0, 0);
+    Sleep(1000);
+    UnhookWindowsHookEx(hook);
+    FreeLibrary(local);
+    return true;
+}
+
+static bool InjectRemoteStub(HANDLE proc, const wchar_t* dllPath) {
 #ifdef _WIN64
     BOOL targetWow64 = FALSE;
     if (IsWow64Process(proc, &targetWow64) && targetWow64) {
         PrintW(L"[!] 目标 Minecraft 是 32 位进程，而 mc_esp.exe 是 64 位。");
         PrintW(L"    请使用 64 位 Java 启动 Minecraft。");
-        CloseHandle(proc);
         return false;
     }
 #else
     PrintW(L"[!] 当前 mc_esp.exe 是 32 位版本，无法注入 64 位游戏。");
     PrintW(L"    请用 64 位 g++ 重新编译（不要加 -m32）。");
-    CloseHandle(proc);
     return false;
 #endif
 
-    HANDLE cfgMap = nullptr;
-    void* cfgView = nullptr;
-    if (!PublishDataDir(pid, dataDir, cfgMap, cfgView)) {
-        CloseHandle(proc);
-        return false;
-    }
-
     const SIZE_T bytes = (wcslen(dllPath) + 1) * sizeof(wchar_t);
-    void* remote = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote) {
+    void* remotePath = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remotePath) {
         PrintW(L"[!] VirtualAllocEx 失败，错误码 %lu", GetLastError());
-        CloseDataDir(cfgMap, cfgView);
-        CloseHandle(proc);
         return false;
     }
-    if (!WriteProcessMemory(proc, remote, dllPath, bytes, nullptr)) {
+    if (!WriteProcessMemory(proc, remotePath, dllPath, bytes, nullptr)) {
         PrintW(L"[!] WriteProcessMemory 失败，错误码 %lu", GetLastError());
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseDataDir(cfgMap, cfgView);
-        CloseHandle(proc);
+        VirtualFreeEx(proc, remotePath, 0, MEM_RELEASE);
         return false;
     }
 
@@ -350,67 +591,122 @@ static bool InjectDllW(DWORD pid, const wchar_t* dllPath, const wchar_t* dataDir
     FARPROC loadLibraryW = GetProcAddress(k32, "LoadLibraryW");
     if (!loadLibraryW) {
         PrintW(L"[!] 找不到 kernel32!LoadLibraryW");
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseDataDir(cfgMap, cfgView);
-        CloseHandle(proc);
+        VirtualFreeEx(proc, remotePath, 0, MEM_RELEASE);
         return false;
     }
 
-    HANDLE thread = CreateRemoteThread(proc, nullptr, 0,
-                                       (LPTHREAD_START_ROUTINE)loadLibraryW,
-                                       remote, 0, nullptr);
+    unsigned char stub[32] = {
+        0x48, 0x83, 0xEC, 0x28,
+        0x48, 0xB9, 0,0,0,0,0,0,0,0,
+        0x48, 0xB8, 0,0,0,0,0,0,0,0,
+        0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x28,
+        0xC3
+    };
+    const uint64_t pathImm = (uint64_t)remotePath;
+    const uint64_t loadImm = (uint64_t)(uintptr_t)loadLibraryW;
+    memcpy(stub + 6, &pathImm, 8);
+    memcpy(stub + 16, &loadImm, 8);
+
+    void* remoteStub = VirtualAllocEx(proc, nullptr, sizeof(stub),
+                                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remoteStub) {
+        PrintW(L"[!] 分配远程桩失败，错误码 %lu", GetLastError());
+        VirtualFreeEx(proc, remotePath, 0, MEM_RELEASE);
+        return false;
+    }
+    if (!WriteProcessMemory(proc, remoteStub, stub, sizeof(stub), nullptr)) {
+        PrintW(L"[!] 写入远程桩失败，错误码 %lu", GetLastError());
+        VirtualFreeEx(proc, remoteStub, 0, MEM_RELEASE);
+        VirtualFreeEx(proc, remotePath, 0, MEM_RELEASE);
+        return false;
+    }
+    DWORD stubProt = 0;
+    if (!VirtualProtectEx(proc, remoteStub, sizeof(stub), PAGE_EXECUTE_READ, &stubProt))
+        VirtualProtectEx(proc, remoteStub, sizeof(stub), PAGE_EXECUTE_READWRITE, &stubProt);
+
+    LPTHREAD_START_ROUTINE rtlStart = RtlUserThreadStartAddr();
+    LPTHREAD_START_ROUTINE start = rtlStart ? rtlStart
+                                            : (LPTHREAD_START_ROUTINE)remoteStub;
+    LPVOID param = rtlStart ? remoteStub : nullptr;
+
+    HANDLE thread = CreateRemoteThread(proc, nullptr, 0, start, param,
+                                       CREATE_SUSPENDED, nullptr);
     if (!thread) {
-        PrintW(L"[!] CreateRemoteThread 失败，错误码 %lu", GetLastError());
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseDataDir(cfgMap, cfgView);
-        CloseHandle(proc);
-        return false;
+        thread = CreateRemoteThread(proc, nullptr, 0, start, param, 0, nullptr);
+        if (!thread) {
+            PrintW(L"[!] CreateRemoteThread 失败，错误码 %lu", GetLastError());
+            VirtualFreeEx(proc, remoteStub, 0, MEM_RELEASE);
+            VirtualFreeEx(proc, remotePath, 0, MEM_RELEASE);
+            return false;
+        }
+    } else {
+        HideThreadFromDebugger(thread);
+        ResumeThread(thread);
     }
 
-    PrintW(L"[*] 远程线程已创建，等待 LoadLibraryW 返回 ...");
+    PrintW(L"[*] 远程线程已创建，等待模块加载 ...");
     DWORD wait = WaitForSingleObject(thread, 15000);
     DWORD exitCode = 0;
     if (wait == WAIT_OBJECT_0) GetExitCodeThread(thread, &exitCode);
     CloseHandle(thread);
 
+    VirtualFreeEx(proc, remoteStub, 0, MEM_RELEASE);
+    VirtualFreeEx(proc, remotePath, 0, MEM_RELEASE);
+
     if (wait != WAIT_OBJECT_0) {
         PrintW(L"[!] 等待远程线程超时，注入可能未完成。");
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseDataDir(cfgMap, cfgView);
-        CloseHandle(proc);
         return false;
     }
-
-    // LoadLibraryW 的 64 位返回值经线程退出码截断后可能为 0，不能仅凭它判定失败；
-    // 真正验证靠下方 esp_log.txt 是否增长。
     if (exitCode == 0)
         PrintW(L"[!] 远程线程返回 0（64 位返回值截断或加载失败），继续检查日志确认 ...");
-
-    VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-    CloseDataDir(cfgMap, cfgView);   // DllMain 已读完目录，映射可以关闭
-    CloseHandle(proc);
     return true;
+}
+
+static bool InjectDllW(DWORD pid, const wchar_t* dllPath, const wchar_t* dataDir) {
+    HANDLE cfgMap = nullptr;
+    void* cfgView = nullptr;
+    if (!PublishDataDir(pid, dataDir, cfgMap, cfgView))
+        return false;
+
+    HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+                                  PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+                              FALSE, pid);
+    bool ok = false;
+    if (proc) {
+        LLog(L"[*] OpenProcess 成功，尝试远程加载 ...");
+        ok = InjectRemoteStub(proc, dllPath);
+        CloseHandle(proc);
+    } else {
+        LLog(L"[!] OpenProcess(%lu) 失败，错误码 %lu", pid, GetLastError());
+    }
+
+    if (!ok) {
+        LLog(L"[*] 改用窗口消息钩子注入 ...");
+        ok = InjectViaWindowHook(pid, dllPath);
+    }
+
+    CloseDataDir(cfgMap, cfgView);
+    return ok;
 }
 
 // ------------------------------------------------------------
 // 注入结果验证：DLL 会写数据目录下的 esp_log.txt / esp_log_new.txt
 // ------------------------------------------------------------
-static void VerifyByLog(const wchar_t* dir) {
-    wchar_t log1[MAX_PATH], log2[MAX_PATH];
+static bool VerifyByLog(const wchar_t* dir, ULONGLONG old1, ULONGLONG old2) {
+    wchar_t log1[MAX_PATH * 2], log2[MAX_PATH * 2];
     wcscpy(log1, dir); wcscat(log1, L"esp_log.txt");
     wcscpy(log2, dir); wcscat(log2, L"esp_log_new.txt");
-    const ULONGLONG old1 = FileSizeW(log1);
-    const ULONGLONG old2 = FileSizeW(log2);
-    Sleep(1200);
+    Sleep(1500);
     const ULONGLONG new1 = FileSizeW(log1);
     const ULONGLONG new2 = FileSizeW(log2);
     if (new1 > old1 || new2 > old2) {
-        PrintW(L"[+] 日志已更新，注入成功（esp.ini / esp_log.txt 位于上述数据目录）。");
-    } else {
-        PrintW(L"[!] 未观察到日志增长。请检查：");
-        PrintW(L"    1) 游戏 Java 是否为 64 位");
-        PrintW(L"    2) 是否以管理员身份运行 mc_esp.exe");
+        LLog(L"[+] 日志已更新，注入成功。游戏内按 INSERT 呼出菜单。");
+        return true;
     }
+    LLog(L"[!] 未观察到游戏进程日志增长（模块可能被安全软件拦截）。");
+    LLog(L"[!] 若安装了火绒：防护中心 → 信任区，把 mc_esp.exe 加进去后再注入。");
+    return false;
 }
 
 // ------------------------------------------------------------
@@ -418,10 +714,41 @@ static void VerifyByLog(const wchar_t* dir) {
 // ------------------------------------------------------------
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
+    SetConsoleTitleW(L"");   // 空标题，避免窗口名扫描命中进程名
+
+    {
+        wchar_t tmp[MAX_PATH] = {};
+        DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n && n < MAX_PATH - 32) {
+            wcscat(tmp, L"mc_esp_loader_log.txt");
+            wcscpy(g_bootLogPath, tmp);
+            wcscpy(g_loaderLogPath, tmp);
+        }
+        LLog(L"[*] 启动 argc=%d  elevated_il=0x%lx", argc, SelfIntegrityRid());
+        for (int i = 0; i < argc && i < 16; ++i)
+            LLog(L"    argv[%d]=%ls", i, argv[i]);
+    }
 
     DWORD pid = 0;
     bool findOnly = false;
+    bool customDir = false;
+    bool useJob = false;
     wchar_t dataDir[MAX_PATH * 2] = {0};
+    wchar_t extDll[MAX_PATH * 2] = {0};
+
+    auto copyArgPath = [](const wchar_t* raw, wchar_t* out, size_t cap) -> bool {
+        wchar_t cleaned[MAX_PATH * 2] = {};
+        if (raw[0] == L'"') ++raw;
+        wcsncpy(cleaned, raw, MAX_PATH * 2 - 2);
+        size_t cn = wcslen(cleaned);
+        if (cn && cleaned[cn - 1] == L'"') cleaned[cn - 1] = 0;
+        for (wchar_t* p = cleaned; *p; ++p) {
+            if (*p == L'/' || *p == L'|') *p = L'\\';
+        }
+        if (wcslen(cleaned) >= cap) return false;
+        wcscpy(out, cleaned);
+        return true;
+    };
 
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"-find") == 0) {
@@ -429,26 +756,57 @@ int wmain(int argc, wchar_t** argv) {
         } else if (_wcsicmp(argv[i], L"-pid") == 0 && i + 1 < argc) {
             pid = (DWORD)wcstoul(argv[++i], nullptr, 10);
         } else if (_wcsicmp(argv[i], L"-dir") == 0 && i + 1 < argc) {
-            if (wcslen(argv[i + 1]) >= MAX_PATH * 2 - 1) {
+            if (!copyArgPath(argv[++i], dataDir, MAX_PATH * 2)) {
                 PrintW(L"[!] 数据目录路径过长");
                 return 1;
             }
-            wcscpy(dataDir, argv[++i]);
             AppendSep(dataDir);
             CreateDirectoryW(dataDir, nullptr);
+            customDir = true;
+        } else if (_wcsicmp(argv[i], L"-dll") == 0 && i + 1 < argc) {
+            if (!copyArgPath(argv[++i], extDll, MAX_PATH * 2)) {
+                PrintW(L"[!] 模块路径过长");
+                return 1;
+            }
+            wchar_t full[MAX_PATH * 2] = {};
+            DWORD n = GetFullPathNameW(extDll, MAX_PATH * 2, full, nullptr);
+            if (n && n < MAX_PATH * 2) wcscpy(extDll, full);
+        } else if (_wcsicmp(argv[i], L"-job") == 0) {
+            useJob = true;
         } else {
             PrintW(L"用法:");
-            PrintW(L"  mc_esp.exe                      自动查找 Minecraft 并注入");
+            PrintW(L"  mc_esp.exe                      自动查找 Minecraft 并注入内嵌模块");
             PrintW(L"  mc_esp.exe -find                仅查找 Minecraft 进程，不注入");
             PrintW(L"  mc_esp.exe -pid <PID>           注入指定 PID");
-            PrintW(L"  mc_esp.exe -dir <数据目录>      自定义 esp.ini / esp_log.txt 保存目录");
-            PrintW(L"  默认数据目录: %APPDATA%\\mc_esp\\");
+            PrintW(L"  mc_esp.exe -dir <数据目录>      自定义数据目录");
+            PrintW(L"  mc_esp.exe -dll <模块路径>      注入指定 DLL（同一套注入）");
             return 1;
         }
     }
 
+    if (useJob) {
+        if (!ReadElevateJob(pid, dataDir, MAX_PATH * 2, extDll, MAX_PATH * 2)) {
+            PrintW(L"[!] 读提升作业文件失败");
+            return 1;
+        }
+        if (dataDir[0]) customDir = true;
+        LLog(L"[*] 作业 dll=%ls", extDll);
+        LLog(L"[*] 作业 dir=%ls", dataDir);
+    }
+
+    if (extDll[0] && GetFileAttributesW(extDll) == INVALID_FILE_ATTRIBUTES) {
+        PrintW(L"[!] 找不到模块: %ls", extDll);
+        return 1;
+    }
+
     if (dataDir[0] == L'\0') {
-        if (!GetDataDirW(dataDir, MAX_PATH * 2)) {
+        if (extDll[0]) {
+            wcscpy(dataDir, extDll);
+            wchar_t* slash = wcsrchr(dataDir, L'\\');
+            if (slash) *(slash + 1) = L'\0';
+            else wcscpy(dataDir, L".\\");
+            CreateDirectoryW(dataDir, nullptr);
+        } else if (!GetDataDirW(dataDir, MAX_PATH * 2)) {
             PrintW(L"[!] 获取默认数据目录失败");
             return 1;
         }
@@ -468,27 +826,62 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
 
-    CleanupStalePayloads();
-
-    wchar_t tempDll[MAX_PATH];
-    if (!ExtractPayload(tempDll, MAX_PATH)) return 1;
-
-    PrintW(L"[*] 单文件内嵌 DLL 已解包: %ls", tempDll);
-    PrintW(L"[*] 数据目录: %ls", dataDir);
-
-    bool ok = InjectDllW(pid, tempDll, dataDir);
-
-    // 注入完成后尝试清理临时 DLL；目标进程仍占用时交给系统延迟删除。
-    if (DeleteFileW(tempDll)) {
-        PrintW(L"[*] 临时 DLL 已清理");
-    } else {
-        MoveFileExW(tempDll, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        PrintW(L"[!] 临时 DLL 暂被游戏占用，已安排稍后清理（%ls）", tempDll);
+    {
+        const DWORD selfRid = SelfIntegrityRid();
+        const DWORD tgtRid = IntegrityRidOfPid(pid);
+        if (tgtRid && selfRid && tgtRid > selfRid) {
+            if (!RelaunchElevated(pid,
+                                 (customDir || extDll[0]) ? dataDir : nullptr,
+                                 extDll[0] ? extDll : nullptr))
+                return 1;
+            return 0;
+        }
     }
 
-    if (!ok) return 1;
-    PrintW(L"[+] 注入流程完成，正在验证 DLL 初始化日志 ...");
-    VerifyByLog(dataDir);
-    PrintW(L"[*] 游戏内按 INSERT 呼出菜单（ESP / 连点设置均在菜单内）。");
-    return 0;
+    CleanupStalePayloads();
+
+    wcscpy(g_loaderLogPath, dataDir);
+    wcscat(g_loaderLogPath, L"loader_log.txt");
+
+    wchar_t log1[MAX_PATH * 2], log2[MAX_PATH * 2];
+    wcscpy(log1, dataDir); wcscat(log1, L"esp_log.txt");
+    wcscpy(log2, dataDir); wcscat(log2, L"esp_log_new.txt");
+    const ULONGLONG old1 = FileSizeW(log1);
+    const ULONGLONG old2 = FileSizeW(log2);
+
+    wchar_t injectDll[MAX_PATH * 2] = {};
+    bool packedPayload = false;
+    if (extDll[0]) {
+        wcscpy(injectDll, extDll);
+        LLog(L"[*] 使用外部模块: %ls", injectDll);
+    } else {
+        if (!ExtractPayload(injectDll, MAX_PATH * 2)) {
+            LLog(L"[!] 解包内嵌模块失败");
+            return 1;
+        }
+        packedPayload = true;
+        LLog(L"[*] 已解包内嵌模块");
+    }
+
+    LLog(L"[*] 数据目录: %ls", dataDir);
+    LLog(L"[*] 目标 PID=%lu  本进程完整性=0x%lx  目标完整性=0x%lx",
+         pid, SelfIntegrityRid(), IntegrityRidOfPid(pid));
+
+    bool ok = InjectDllW(pid, injectDll, dataDir);
+
+    if (packedPayload) {
+        if (DeleteFileW(injectDll)) {
+            LLog(L"[*] 临时 DLL 已清理");
+        } else {
+            MoveFileExW(injectDll, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            LLog(L"[!] 临时 DLL 暂被占用，已安排稍后清理");
+        }
+    }
+
+    if (!ok) {
+        LLog(L"[!] 注入调用失败");
+        return 1;
+    }
+    LLog(L"[+] 注入调用完成，正在验证游戏内日志 ...");
+    return VerifyByLog(dataDir, old1, old2) ? 0 : 1;
 }

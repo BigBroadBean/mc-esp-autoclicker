@@ -123,7 +123,23 @@ struct PlayerInfo {
     bool   chargingBow = false;   // 正在拉弓蓄力
     int    useTicks = 0;          // 已蓄力 tick 数
     double vx = 0, vy = 0, vz = 0; // 玩家当前速度（blocks/tick，动量继承）
+    bool   motionValid = false;    // 速度读取是否成功
     bool   onGround = false;       // 玩家是否在地面（决定垂直动量是否继承）
+    float  fallDistance = 0.0f;    // 当前下落距离（Smart 暴击判断）
+    bool   fallDistanceValid = false;
+    bool   sprinting = false;      // 当前是否处于疾跑
+    bool   sprintingValid = false;
+    bool   climbing = false;       // 梯子/可攀爬方块上，不能暴击
+    bool   climbingValid = false;
+    // 反击退 / 受伤检测（字段缺失时保持默认）
+    int    hurtTime = 0;
+    bool   hurtMarked = false;
+    float  health = 0.0f;
+    bool   healthValid = false;
+    bool   inWater = false;
+    bool   passenger = false;
+    bool   spectator = false;
+    bool   flying = false;
 };
 
 // 返回当前相机数据；失败 ok=false。
@@ -149,3 +165,11 @@ bool jvm_clip_block(double x0, double y0, double z0,
 int jvm_collect_entities(double camX, double camY, double camZ, float partialTick,
                          bool needAimData, bool needAimVelocity,
                          std::vector<EntityData>& out);
+
+// ---- 反击退：不改包，在 Minecraft.tick 入口、travel 之前 jumpFromGround ----
+void jvm_jumpreset_set_enabled(bool on);
+void jvm_jumpreset_set_delay_ms(int ms);
+void jvm_jumpreset_set_max_wait_ms(int ms);
+bool jvm_jumpreset_ensure_hook();
+bool jvm_jumpreset_hooked();
+bool jvm_local_jump_from_ground();   // SwapBuffers 兜底（会晚一拍）

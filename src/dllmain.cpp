@@ -10,7 +10,28 @@
 extern "C" __declspec(dllexport) DWORD WINAPI esp_thread_main(LPVOID);
 extern "C" __declspec(dllexport) void esp_stop();
 
+// SetWindowsHookEx 注入：加载器在本进程 LoadLibrary 取这个地址，
+// 由系统把 DLL 映射进游戏。钩子本身什么都不做。
+extern "C" __declspec(dllexport) LRESULT CALLBACK EspMsgHook(int code, WPARAM wParam, LPARAM lParam) {
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
 static HANDLE g_thread = nullptr;
+static HMODULE g_selfModule = nullptr;   // LoadLibrary 路径：延后擦 PE 头用
+
+// ThreadHideFromDebugger (0x11)：本线程对调试器/部分线程枚举不可见。
+static void hide_thread_from_debugger(HANDLE h) {
+    if (!h) return;
+    using NtSetInformationThread_t = LONG (WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    static NtSetInformationThread_t NtSet = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        NtSet = (NtSetInformationThread_t)GetProcAddress(
+            GetModuleHandleA("ntdll.dll"), "NtSetInformationThread");
+    }
+    if (NtSet) NtSet(h, 0x11, nullptr, 0);
+}
 
 // 伪装线程起点：CreateThread(起点=ntdll!RtlUserThreadStart, 参数=真实函数)。
 // 已本地验证：这样创建的线程，NtQueryInformationThread 读到的 StartAddress
@@ -20,7 +41,14 @@ HANDLE spawn_hidden_thread(LPTHREAD_START_ROUTINE fn) {
     if (!rtlStart)
         rtlStart = (LPTHREAD_START_ROUTINE)GetProcAddress(
             GetModuleHandleA("ntdll.dll"), "RtlUserThreadStart");
-    return CreateThread(nullptr, 0, rtlStart, (LPVOID)fn, 0, nullptr);
+    LPTHREAD_START_ROUTINE start = rtlStart ? rtlStart : fn;
+    LPVOID param = rtlStart ? (LPVOID)fn : nullptr;
+    HANDLE h = CreateThread(nullptr, 0, start, param, CREATE_SUSPENDED, nullptr);
+    if (!h)
+        return CreateThread(nullptr, 0, start, param, 0, nullptr);
+    hide_thread_from_debugger(h);
+    ResumeThread(h);
+    return h;
 }
 
 // 手动映射注入时由注入器传入的信息（本仓库当前使用 loader.cpp 的 LoadLibrary 路径；dir 字段保留兼容）
@@ -45,11 +73,29 @@ __declspec(dllexport) EspManualInfo g_espInfo = {};    // 定义（dllexport 保
 static uintptr_t g_pdata = 0;
 
 // ---- 反注入检测规避：从 PEB 模块链表摘除自身 ----
-// 游戏可能通过枚举已加载模块（Toolhelp/GetModuleHandle 等）发现注入的 DLL 而自动退出。
-// 在 DllMain ATTACH 内把本 DLL 的 LDR 表项从三条模块链表中摘除，
-// 之后模块枚举与 GetModuleHandle 都看不到本 DLL，而 DLL 仍正常驻留执行。
-// x64 布局：TEB->PEB 位于 gs:[0x60]；PEB->Ldr 位于 +0x18；
-// Ldr->InMemoryOrderModuleList 位于 +0x20；表项 InMemoryOrderLinks 位于 +0x10，DllBase 位于 +0x30。
+// 对应网易启动器 /salog-new 一类“进程检测 / DLL 检测 / 注入检测”的本地侧：
+// Toolhelp、EnumProcessModules 走三条 LDR 链表；GetModuleHandle 走 HashLinks。
+// 只摘三条链表时，按名字取模块仍能命中。x64 LDR_DATA_TABLE_ENTRY：
+//   +0x00 InLoadOrder  +0x10 InMemoryOrder  +0x20 InInitializationOrder
+//   +0x30 DllBase      +0x48 FullDllName    +0x58 BaseDllName  +0x70 HashLinks
+static void unlink_list_entry(LIST_ENTRY* e) {
+    if (!e || !e->Flink || !e->Blink) return;
+    if (e->Flink->Blink != e || e->Blink->Flink != e) return;
+    e->Blink->Flink = e->Flink;
+    e->Flink->Blink = e->Blink;
+    e->Flink = e->Blink = e;
+}
+
+static void wipe_ldr_name(BYTE* entry, size_t off) {
+    struct UStr { USHORT Length; USHORT MaximumLength; PWSTR Buffer; };
+    auto* u = (UStr*)(entry + off);
+    if (u->Buffer && u->MaximumLength)
+        SecureZeroMemory(u->Buffer, u->MaximumLength);
+    u->Length = 0;
+    u->MaximumLength = 0;
+    u->Buffer = nullptr;
+}
+
 static void hide_module_from_peb(HMODULE self, bool& found) {
     found = false;
     BYTE* peb = (BYTE*)__readgsqword(0x60);
@@ -59,19 +105,15 @@ static void hide_module_from_peb(HMODULE self, bool& found) {
     LIST_ENTRY* memHead = (LIST_ENTRY*)(ldr + 0x20);
     for (LIST_ENTRY* e = memHead->Flink; e != memHead; e = e->Flink) {
         BYTE* entry = (BYTE*)e - 0x10;                 // InMemoryOrderLinks 偏移 0x10
-        if (*(void**)(entry + 0x30) == (void*)self) {  // DllBase 偏移 0x30
-            LIST_ENTRY* il = (LIST_ENTRY*)(entry + 0x00);  // InLoadOrderLinks
-            LIST_ENTRY* im = (LIST_ENTRY*)(entry + 0x10);  // InMemoryOrderLinks
-            LIST_ENTRY* ii = (LIST_ENTRY*)(entry + 0x20);  // InInitializationOrderLinks
-            il->Blink->Flink = il->Flink; il->Flink->Blink = il->Blink;
-            im->Blink->Flink = im->Flink; im->Flink->Blink = im->Blink;
-            ii->Blink->Flink = ii->Flink; ii->Flink->Blink = ii->Blink;
-            il->Flink = il->Blink = il;
-            im->Flink = im->Blink = im;
-            ii->Flink = ii->Blink = ii;
-            found = true;
-            break;
-        }
+        if (*(void**)(entry + 0x30) != (void*)self) continue;  // DllBase 偏移 0x30
+        unlink_list_entry((LIST_ENTRY*)(entry + 0x00));  // InLoadOrderLinks
+        unlink_list_entry((LIST_ENTRY*)(entry + 0x10));  // InMemoryOrderLinks
+        unlink_list_entry((LIST_ENTRY*)(entry + 0x20));  // InInitializationOrderLinks
+        unlink_list_entry((LIST_ENTRY*)(entry + 0x70));  // HashLinks
+        wipe_ldr_name(entry, 0x48);                      // FullDllName
+        wipe_ldr_name(entry, 0x58);                      // BaseDllName
+        found = true;
+        break;
     }
 }
 
@@ -90,11 +132,46 @@ static void scrub_pe_header(uintptr_t base) {
     if (nt->Signature == IMAGE_NT_SIGNATURE)
         headerSize = nt->OptionalHeader.SizeOfHeaders;
     if (headerSize == 0 || headerSize > 0x1000) headerSize = 0x1000;
+    DWORD oldProt = 0;
+    if (!VirtualProtect((LPVOID)base, headerSize, PAGE_READWRITE, &oldProt)) {
+        esp_log("[dll] PE 头 VirtualProtect 失败 err=%lu", GetLastError());
+        return;
+    }
     // 节首地址恒 >= SizeOfHeaders，覆盖头区绝不会碰到 .text。
     volatile DWORD* p = (volatile DWORD*)base;
     p[0] = ESP_MAGIC;                                  // 覆盖 MZ 并写入哨兵
     for (size_t i = 1; i < headerSize / 4; ++i) p[i] = 0;   // 其余头区清零（普通匿名内存形态）
+    DWORD tmp = 0;
+    VirtualProtect((LPVOID)base, headerSize, oldProt, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), (LPCVOID)base, headerSize);
     esp_log("[dll] 已清理 PE 头痕迹 base=%p size=0x%X", (void*)base, headerSize);
+}
+
+static void register_unwind_table(HMODULE self) {
+    if (!self || g_pdata) return;
+    auto* dos = (PIMAGE_DOS_HEADER)self;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    auto* nt = (PIMAGE_NT_HEADERS64)((BYTE*)self + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    DWORD excRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+    DWORD excSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+    if (!excRva || !excSize) return;
+    auto* rt = (PRUNTIME_FUNCTION)((BYTE*)self + excRva);
+    DWORD count = excSize / sizeof(RUNTIME_FUNCTION);
+    if (RtlAddFunctionTable(rt, count, (DWORD64)self)) {
+        g_pdata = (uintptr_t)rt;
+        esp_log("[dll] 已注册异常展开表 %u 项", count);
+    }
+}
+
+// LoadLibrary 路径：PEB 已摘链后，工作线程再注册 .pdata 并擦 MZ，
+// 给宿主留出 GetProcAddress(dll_unload) 的窗口（冒烟测试依赖）。
+void stealth_finalize_module() {
+    HMODULE self = g_selfModule;
+    if (!self) return;
+    register_unwind_table(self);
+    scrub_pe_header((uintptr_t)self);
+    g_selfModule = nullptr;
 }
 
 // 供注入器热卸载调用（在 DllMain 之外执行，避免加载锁内等待导致死锁）：
@@ -176,14 +253,13 @@ extern "C" __declspec(dllexport) DWORD WINAPI esp_manual_entry(LPVOID param) {
 // 把【数据目录】（%APPDATA%\mc_esp 或 -dir 指定的目录）告诉即将进入
 // DllMain 的本 DLL。这样 esp.ini / esp_log.txt 写到哪里与 exe 所在目录无关。
 // 名称只依赖当前进程 PID；加载器与 DLL 两端固定 4096 字节宽字符容量。
-static void apply_injected_data_directory() {
+static bool apply_injected_data_directory() {
     wchar_t name[96];
-    swprintf(name, 96, L"Local\\mc_esp_dir_%lu", GetCurrentProcessId());
+    // 与 loader.cpp 保持一致；避免 Local\mc_esp_* 这种可被进程扫描直接命中的名字。
+    swprintf(name, 96, L"Local\\SessionMeta_%lu", GetCurrentProcessId());
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
-    if (!h) {
-        esp_log("[dll] 数据目录映射不存在（使用 MC_ESP_DATA_DIR 或 %APPDATA%\\mc_esp）");
-        return;
-    }
+    if (!h) return false;
+    bool ok = false;
     void* view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
     if (view) {
         wchar_t buf[MAX_PATH * 2] = {0};
@@ -191,10 +267,27 @@ static void apply_injected_data_directory() {
         if (buf[0]) {
             data_set_directory(buf);
             esp_log("[dll] 使用加载器数据目录映射: %ls", buf);
+            ok = true;
         }
         UnmapViewOfFile(view);
     }
     CloseHandle(h);
+    return ok;
+}
+
+static bool is_java_host() {
+    wchar_t exe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
+    const wchar_t* base = wcsrchr(exe, L'\\');
+    base = base ? base + 1 : exe;
+    return _wcsicmp(base, L"java.exe") == 0 || _wcsicmp(base, L"javaw.exe") == 0;
+}
+
+static bool should_start_esp(bool mappingOk) {
+    if (mappingOk) return true;
+    if (GetModuleHandleW(L"jvm.dll")) return true;
+    if (GetEnvironmentVariableW(L"MC_ESP_DATA_DIR", nullptr, 0) > 0) return true;
+    return is_java_host();
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
@@ -211,16 +304,21 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             }
             // 单文件 EXE：读取加载器传入的数据目录。若没有映射，common.cpp
             // 会回退到 MC_ESP_DATA_DIR 或 %APPDATA%\\mc_esp。
-            apply_injected_data_directory();
+            const bool mappingOk = apply_injected_data_directory();
             if (manualMap) {
                 // 手动映射：无模块项、无文件路径。线程由 esp_manual_entry 启动。
                 esp_log("[dll] mc_esp 手动映射加载（PEB 无模块项）");
                 break;
             }
+            // SetWindowsHookEx 会先把 DLL 载入注入器进程以取钩子地址：
+            // 此时没有 JVM / 加载器映射，不能启动 ESP、不能摘 PEB。
+            if (!should_start_esp(mappingOk))
+                break;
             // 反注入检测规避：从 PEB 模块链表摘除自身（LoadLibrary 注入路径）
+            g_selfModule = hModule;
             bool hidden = false;
             hide_module_from_peb(hModule, hidden);
-            esp_log("[dll] mc_esp 已加载（模块隐藏:%s），启动 ESP 线程",
+            esp_log("[dll] 已加载（模块隐藏:%s），启动工作线程",
                     hidden ? "成功" : "失败");
             // 新线程运行，避免在 DllMain 加载锁内调用 JNI 造成死锁
             g_thread = spawn_hidden_thread(esp_thread_main);

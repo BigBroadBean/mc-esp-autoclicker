@@ -12,6 +12,7 @@
 #include <jvmti.h>
 #include <cmath>
 #include <atomic>
+#include <mutex>
 #include <unordered_map>
 
 static JavaVM* g_vm = nullptr;
@@ -69,7 +70,8 @@ static jclass c_Minecraft, c_ClientLevel, c_Entity, c_LivingEntity, c_Player,
              c_Projectile, c_ItemStack, c_Item,
              c_HitResult, c_EntityHitResult, c_BlockItem,
              c_ClipContext, c_ClipContext_Block, c_ClipContext_Fluid,
-             c_HitResult_Type, c_BlockHitResult;
+             c_HitResult_Type, c_BlockHitResult,
+             c_Abilities;
 
 static jmethodID m_getInstance, m_getFrameTime,            // Minecraft
                  m_entitiesForRendering,                    // ClientLevel
@@ -89,12 +91,18 @@ static jmethodID m_getInstance, m_getFrameTime,            // Minecraft
                  m_getItem, m_getItemDesc,                  // ItemStack / Item
                  m_hitResultGetType, m_hitGetEntity,        // HitResult / EntityHitResult
                  m_clip, m_hitGetType, m_hitGetLocation,     // Level / HitResult
-                 m_v3Ctor, m_ccCtor;                         // Vec3 / ClipContext 构造器
+                 m_v3Ctor, m_ccCtor,                         // Vec3 / ClipContext 构造器
+                 m_isInWater, m_isPassenger, m_isSpectator, m_isSprinting,
+                 m_onClimbable, m_getAbilities,               // 反击退 / Smart 暴击辅助
+                 m_lerpMotion, m_setDeltaMovement3, m_jumpFromGround, m_isSameThread,
+                 m_clientTick;
 static jfieldID f_level, f_gameRenderer, f_player, f_screen,       // Minecraft
                 f_options, f_hitResult,                              // Minecraft
                 f_x, f_y, f_z, f_xo, f_yo, f_zo,                    // Entity
                 f_onGround,                                         // Entity（玩家是否在地面）
-                f_vx, f_vy, f_vz;                                   // Vec3
+                f_vx, f_vy, f_vz,                                   // Vec3
+                 f_hurtTime, f_hurtMarked, f_fallDistance,
+                 f_abilitiesFlying;                                  // 反击退 / Smart 暴击
 
 // ---- 连点器战斗状态缓存（仅游戏渲染线程访问） ----
 // canAttack/canPlace 每帧在 SwapBuffers 钩子内直接读取，不再经过 UDP/共享内存。
@@ -110,6 +118,12 @@ static bool jvmti_init() {
     if (g_jvmti) return true;
     if (g_vm->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_2) != JNI_OK || !g_jvmti)
         return false;
+    jvmtiCapabilities cap{};
+    cap.can_generate_breakpoint_events = 1;
+    cap.can_access_local_variables = 1;
+    jvmtiError e = g_jvmti->AddCapabilities(&cap);
+    if (e != JVMTI_ERROR_NONE)
+        esp_log("[jvmti] AddCapabilities err=%d（断点延迟速度包可能不可用）", (int)e);
     return true;
 }
 
@@ -719,6 +733,74 @@ bool jvm_resolve_all() {
                                   "(Lnet/minecraft/client/Camera;FZ)D", false);
     }
 
+    // ---- 反击退（可选；缺失不影响 ESP）----
+    RES_CLS(c_Abilities, "net/minecraft/world/entity/player/Abilities");
+    {
+        static const char* n[] = {"f_20916_", "hurtTime"};
+        f_hurtTime = resolve_field(c_LivingEntity, "hurtTime", n, 2, "I", false);
+    }
+    {
+        static const char* n[] = {"f_19812_", "hurtMarked"};
+        f_hurtMarked = resolve_field(c_Entity, "hurtMarked", n, 2, "Z", false);
+    }
+    {
+        static const char* n[] = {"f_20884_", "fallDistance"};
+        f_fallDistance = resolve_field(c_LivingEntity, "fallDistance", n, 2, "F", false);
+    }
+    {
+        static const char* n[] = {"m_20069_", "isInWater"};
+        m_isInWater = resolve_method(c_Entity, "isInWater", n, 2, "()Z", false);
+    }
+    {
+        static const char* n[] = {"m_20159_", "isPassenger"};
+        m_isPassenger = resolve_method(c_Entity, "isPassenger", n, 2, "()Z", false);
+    }
+    {
+        static const char* n[] = {"m_20115_", "isSprinting"};
+        m_isSprinting = resolve_method(c_Entity, "isSprinting", n, 2, "()Z", false);
+    }
+    {
+        static const char* n[] = {"m_6047_", "onClimbable", "isClimbing"};
+        m_onClimbable = resolve_method(c_LivingEntity, "onClimbable", n, 3, "()Z", false);
+        if (!m_onClimbable)
+            m_onClimbable = resolve_method(c_Entity, "onClimbable", n, 3, "()Z", false);
+    }
+    {
+        static const char* n[] = {"m_5833_", "isSpectator"};
+        m_isSpectator = resolve_method(c_Player, "isSpectator", n, 2, "()Z", false);
+        if (!m_isSpectator)
+            m_isSpectator = resolve_method(c_Entity, "Entity.isSpectator", n, 2, "()Z", false);
+    }
+    {
+        static const char* n[] = {"m_150110_", "getAbilities"};
+        m_getAbilities = resolve_method(c_Player, "getAbilities", n, 2,
+                                        "()Lnet/minecraft/world/entity/player/Abilities;", false);
+    }
+    {
+        static const char* n[] = {"f_35935_", "flying"};
+        f_abilitiesFlying = resolve_field(c_Abilities, "flying", n, 2, "Z", false);
+    }
+    {
+        static const char* n[] = {"m_20257_", "lerpMotion", "setVelocityClient"};
+        m_lerpMotion = resolve_method(c_Entity, "lerpMotion", n, 3, "(DDD)V", false);
+    }
+    {
+        static const char* n[] = {"m_20334_", "setDeltaMovement", "setVelocity"};
+        m_setDeltaMovement3 = resolve_method(c_Entity, "setDeltaMovement", n, 3, "(DDD)V", false);
+    }
+    {
+        static const char* n[] = {"m_213548_", "jumpFromGround", "jump"};
+        m_jumpFromGround = resolve_method(c_LivingEntity, "jumpFromGround", n, 3, "()V", false);
+    }
+    {
+        static const char* n[] = {"m_18695_", "isSameThread"};
+        m_isSameThread = resolve_method(c_Minecraft, "isSameThread", n, 2, "()Z", false);
+    }
+    {
+        static const char* n[] = {"m_91391_", "tick", "m_86685_"};
+        m_clientTick = resolve_method(c_Minecraft, "Minecraft.tick", n, 3, "()V", false);
+    }
+
     // ---- Component / Iterable / Iterator ----
     {
         static const char* n[] = {"getString"};
@@ -757,7 +839,7 @@ void jvm_cleanup() {
     rel(c_ChatScreen); rel(c_Projectile); rel(c_ItemStack); rel(c_Item);
     rel(c_HitResult); rel(c_EntityHitResult); rel(c_BlockItem);
     rel(c_ClipContext); rel(c_ClipContext_Block); rel(c_ClipContext_Fluid);
-    rel(c_HitResult_Type); rel(c_BlockHitResult);
+    rel(c_HitResult_Type); rel(c_BlockHitResult); rel(c_Abilities);
     if (g_transform_cl) { g_env->DeleteGlobalRef(g_transform_cl); g_transform_cl = nullptr; }
     g_mouseSensitivityCache = 0.5f;
     g_mouseSensitivityValid = false;
@@ -900,6 +982,71 @@ PlayerInfo jvm_read_player() {
     // 玩家当前速度（动量继承：水平恒继承，垂直仅非地面时继承）
     p.onGround = f_onGround ? g_env->GetBooleanField(self, f_onGround) : false;
     if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+
+    // Smart 暴击需要区分“已经下落”和“仍在上升”，以及当前是否仍在疾跑。
+    if (f_fallDistance) {
+        p.fallDistance = g_env->GetFloatField(self, f_fallDistance);
+        if (g_env->ExceptionCheck()) {
+            g_env->ExceptionClear();
+            p.fallDistance = 0.0f;
+        } else if (std::isfinite(p.fallDistance)) {
+            p.fallDistanceValid = true;
+        }
+    }
+    if (m_isSprinting) {
+        p.sprinting = g_env->CallBooleanMethod(self, m_isSprinting) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) {
+            g_env->ExceptionClear();
+            p.sprinting = false;
+        } else {
+            p.sprintingValid = true;
+        }
+    }
+    if (m_onClimbable) {
+        p.climbing = g_env->CallBooleanMethod(self, m_onClimbable) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) {
+            g_env->ExceptionClear();
+            p.climbing = false;
+        } else {
+            p.climbingValid = true;
+        }
+    }
+
+    if (f_hurtTime) {
+        p.hurtTime = g_env->GetIntField(self, f_hurtTime);
+        if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); p.hurtTime = 0; }
+    }
+    if (f_hurtMarked) {
+        p.hurtMarked = g_env->GetBooleanField(self, f_hurtMarked) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); p.hurtMarked = false; }
+    }
+    if (m_getHealth) {
+        p.health = g_env->CallFloatMethod(self, m_getHealth);
+        if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+        else p.healthValid = true;
+    }
+    if (m_isInWater) {
+        p.inWater = g_env->CallBooleanMethod(self, m_isInWater) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); p.inWater = false; }
+    }
+    if (m_isPassenger) {
+        p.passenger = g_env->CallBooleanMethod(self, m_isPassenger) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); p.passenger = false; }
+    }
+    if (m_isSpectator) {
+        p.spectator = g_env->CallBooleanMethod(self, m_isSpectator) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); p.spectator = false; }
+    }
+    if (m_getAbilities && f_abilitiesFlying) {
+        jobject ab = g_env->CallObjectMethod(self, m_getAbilities);
+        if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+        if (ab) {
+            p.flying = g_env->GetBooleanField(ab, f_abilitiesFlying) == JNI_TRUE;
+            if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); p.flying = false; }
+            g_env->DeleteLocalRef(ab);
+        }
+    }
+
     if (m_getDeltaMovement) {
         jobject mv = g_env->CallObjectMethod(self, m_getDeltaMovement);
         if (g_env->ExceptionCheck()) g_env->ExceptionClear();
@@ -907,7 +1054,11 @@ PlayerInfo jvm_read_player() {
             p.vx = g_env->GetDoubleField(mv, f_vx);
             p.vy = g_env->GetDoubleField(mv, f_vy);
             p.vz = g_env->GetDoubleField(mv, f_vz);
-            if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+            if (g_env->ExceptionCheck()) {
+                g_env->ExceptionClear();
+            } else if (std::isfinite(p.vx) && std::isfinite(p.vy) && std::isfinite(p.vz)) {
+                p.motionValid = true;
+            }
             g_env->DeleteLocalRef(mv);
         }
     }
@@ -1451,4 +1602,275 @@ int jvm_collect_entities(double camX, double camY, double camZ, float partialTic
 
     g_env->PopLocalFrame(nullptr);
     return count;
+}
+
+// ============================================================
+//  反击退：Minecraft.tick 入口 jumpFromGround
+//
+//  包照常处理。runTick 里先跑完排队的速度包，再进 tick() / travel()。
+//  在 tick 开头、仍是上一拍的 onGround 时跳，就是当 tick 的 jump reset，
+//  不会扣包、也不会和服务器速度对不上。
+// ============================================================
+static std::atomic<bool> g_jrEnabled{false};
+static std::atomic<bool> g_jrHooked{false};
+static std::atomic<int>  g_jrDelayMs{0};
+static std::atomic<int>  g_jrMaxWaitMs{1200};
+static std::mutex g_jrStateMutex;
+static bool g_jrBp = false;
+static bool g_jrEpisode = false;
+static bool g_jrKnockback = false;
+static bool g_jrJumped = false;
+static int  g_jrPrevHurt = 0;
+static bool g_jrPrevHurtMarked = false;
+static bool g_jrPrevMotionValid = false;
+static double g_jrPrevVx = 0.0, g_jrPrevVy = 0.0, g_jrPrevVz = 0.0;
+static DWORD g_jrHitMs = 0;
+static DWORD g_jrLastJumpMs = 0;
+
+static jobject jr_local_player(JNIEnv* jni) {
+    if (!jni || !c_Minecraft || !m_getInstance || !f_player) return nullptr;
+    jobject mc = jni->CallStaticObjectMethod(c_Minecraft, m_getInstance);
+    if (jni->ExceptionCheck()) { jni->ExceptionClear(); return nullptr; }
+    if (!mc) return nullptr;
+    jobject player = jni->GetObjectField(mc, f_player);
+    if (jni->ExceptionCheck()) { jni->ExceptionClear(); player = nullptr; }
+    jni->DeleteLocalRef(mc);
+    return player;
+}
+
+static void jr_try_jump(JNIEnv* jni) {
+    std::lock_guard<std::mutex> stateLock(g_jrStateMutex);
+    if (!g_jrEnabled.load(std::memory_order_acquire)) return;
+    if (!m_jumpFromGround) return;
+    jobject player = jr_local_player(jni);
+    if (!player) return;
+
+    const bool onGround = f_onGround && jni->GetBooleanField(player, f_onGround) == JNI_TRUE;
+    if (jni->ExceptionCheck()) { jni->ExceptionClear(); jni->DeleteLocalRef(player); return; }
+
+    // 在 tick 回调里再次做环境过滤，避免渲染线程上一帧的 PlayerInfo 尚未更新时
+    // 在水中、梯子、乘载或飞行状态误触发 jump reset。
+    auto call_bool = [&](jmethodID method) -> bool {
+        if (!method) return false;
+        const bool value = jni->CallBooleanMethod(player, method) == JNI_TRUE;
+        if (jni->ExceptionCheck()) { jni->ExceptionClear(); return false; }
+        return value;
+    };
+    const bool unsafeEnvironment = call_bool(m_isInWater) ||
+                                   call_bool(m_isPassenger) ||
+                                   call_bool(m_onClimbable) ||
+                                   call_bool(m_isSpectator);
+    bool flying = false;
+    if (m_getAbilities && f_abilitiesFlying) {
+        jobject abilities = jni->CallObjectMethod(player, m_getAbilities);
+        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        if (abilities) {
+            flying = jni->GetBooleanField(abilities, f_abilitiesFlying) == JNI_TRUE;
+            if (jni->ExceptionCheck()) { jni->ExceptionClear(); flying = false; }
+            jni->DeleteLocalRef(abilities);
+        }
+    }
+    if (unsafeEnvironment || flying) {
+        jni->DeleteLocalRef(player);
+        return;
+    }
+
+    int hurtTime = 0;
+    if (f_hurtTime) {
+        hurtTime = jni->GetIntField(player, f_hurtTime);
+        if (jni->ExceptionCheck()) { jni->ExceptionClear(); hurtTime = 0; }
+    }
+    bool hurtMarked = false;
+    if (f_hurtMarked) {
+        hurtMarked = jni->GetBooleanField(player, f_hurtMarked) == JNI_TRUE;
+        if (jni->ExceptionCheck()) { jni->ExceptionClear(); hurtMarked = false; }
+    }
+
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    bool motionValid = false;
+    if (m_getDeltaMovement && f_vx && f_vy && f_vz) {
+        jobject mv = jni->CallObjectMethod(player, m_getDeltaMovement);
+        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        if (mv) {
+            vx = jni->GetDoubleField(mv, f_vx);
+            vy = jni->GetDoubleField(mv, f_vy);
+            vz = jni->GetDoubleField(mv, f_vz);
+            if (jni->ExceptionCheck()) {
+                jni->ExceptionClear();
+            } else if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)) {
+                motionValid = true;
+            }
+            jni->DeleteLocalRef(mv);
+        }
+    }
+
+    const DWORD now = GetTickCount();
+    const bool hitNow = hurtTime > 0 || hurtMarked;
+    const bool newHit = hurtTime > g_jrPrevHurt ||
+                        (hurtMarked && !g_jrPrevHurtMarked);
+
+    // 过滤单纯的摔伤/火焰伤害：受击本身不等于击退。
+    // 优先使用 hurtMarked 上升沿，其次检测受击前后的速度突变。
+    // 这样只有真正伴随击飞/速度更新的受击才会创建 reset episode。
+    double dvh = 0.0;
+    double dvy = 0.0;
+    if (motionValid && g_jrPrevMotionValid) {
+        dvh = std::hypot(vx - g_jrPrevVx, vz - g_jrPrevVz);
+        dvy = vy - g_jrPrevVy;
+    }
+    const bool markedEdge = hurtMarked && !g_jrPrevHurtMarked;
+    const bool motionImpulse = motionValid && g_jrPrevMotionValid &&
+                               (dvh >= 0.10 || dvy >= 0.10);
+    const bool likelyKnockback = markedEdge || motionImpulse;
+
+    // 用“受击事件 episode”而不是单纯的 hurtTime 电平控制：
+    // - hurtTime 重新升高 / hurtMarked 上升沿 = 新的一次受击；
+    // - 同一次受击即使在空中持续多 tick，也只允许一次 jump reset；
+    // - 受击后先飞起，落地仍在等待窗口内时可以补做 reset。
+    if (!g_jrEpisode && newHit && likelyKnockback) {
+        g_jrEpisode = true;
+        g_jrKnockback = true;
+        g_jrJumped = false;
+        g_jrHitMs = now;
+    } else if (g_jrEpisode && newHit && likelyKnockback &&
+               (int)(now - g_jrHitMs) > 25) {
+        g_jrJumped = false;
+        g_jrHitMs = now;
+    }
+
+    g_jrPrevHurt = hurtTime;
+    g_jrPrevHurtMarked = hurtMarked;
+    g_jrPrevMotionValid = motionValid;
+    g_jrPrevVx = vx;
+    g_jrPrevVy = vy;
+    g_jrPrevVz = vz;
+
+    // 已经完成本次 jump reset 后，等待本次伤害状态彻底结束再关闭 episode；
+    // 未完成时则保留 episode，允许玩家在 hurtTime 清零后仍在空中落地补做一次。
+    if (!hitNow && g_jrJumped) {
+        g_jrEpisode = false;
+        g_jrKnockback = false;
+        g_jrHitMs = 0;
+    }
+
+    if (!g_jrEpisode || !g_jrKnockback || g_jrJumped) {
+        jni->DeleteLocalRef(player);
+        return;
+    }
+    const int maxWait = g_jrMaxWaitMs.load(std::memory_order_acquire);
+    if (maxWait > 0 && (int)(now - g_jrHitMs) > maxWait) {
+        g_jrEpisode = false;
+        g_jrKnockback = false;
+        g_jrHitMs = 0;
+        jni->DeleteLocalRef(player);
+        return;
+    }
+    if (!onGround) {
+        jni->DeleteLocalRef(player);
+        return;
+    }
+
+    const int delay = g_jrDelayMs.load(std::memory_order_acquire);
+    if (delay > 0 && (int)(now - g_jrHitMs) < delay) {
+        jni->DeleteLocalRef(player);
+        return;
+    }
+    if (g_jrLastJumpMs != 0 && (int)(now - g_jrLastJumpMs) < 50) {
+        jni->DeleteLocalRef(player);
+        return;
+    }
+
+    jni->CallVoidMethod(player, m_jumpFromGround);
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+    else {
+        g_jrJumped = true;
+        g_jrLastJumpMs = now;
+    }
+    jni->DeleteLocalRef(player);
+}
+
+static void JNICALL jr_breakpoint(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
+                                  jmethodID method, jlocation location) {
+    (void)jvmti; (void)thread; (void)location;
+    if (method != m_clientTick) return;
+    if (!jni) return;
+    jr_try_jump(jni);
+}
+
+void jvm_jumpreset_set_enabled(bool on) {
+    std::lock_guard<std::mutex> stateLock(g_jrStateMutex);
+    g_jrEnabled.store(on, std::memory_order_release);
+    if (!on) {
+        g_jrEpisode = false;
+        g_jrKnockback = false;
+        g_jrJumped = false;
+        g_jrHitMs = 0;
+        g_jrLastJumpMs = 0;
+        g_jrPrevHurt = 0;
+        g_jrPrevHurtMarked = false;
+        g_jrPrevMotionValid = false;
+    }
+}
+
+void jvm_jumpreset_set_delay_ms(int ms) {
+    if (ms < 0) ms = 0;
+    if (ms > 150) ms = 150;
+    g_jrDelayMs.store(ms, std::memory_order_release);
+}
+
+void jvm_jumpreset_set_max_wait_ms(int ms) {
+    if (ms < 200) ms = 200;
+    if (ms > 2500) ms = 2500;
+    g_jrMaxWaitMs.store(ms, std::memory_order_release);
+}
+
+bool jvm_jumpreset_hooked() {
+    return g_jrHooked.load(std::memory_order_acquire);
+}
+
+bool jvm_jumpreset_ensure_hook() {
+    if (g_jrHooked.load(std::memory_order_acquire)) return true;
+    if (!g_jvmti || !g_env || !g_resolved.load(std::memory_order_acquire)) return false;
+    if (!m_clientTick) {
+        static const char* n[] = {"tick", "m_91391_", "m_86685_"};
+        m_clientTick = resolve_method(c_Minecraft, "Minecraft.tick", n, 3, "()V", false);
+    }
+    if (!m_clientTick || !m_jumpFromGround) {
+        esp_log("[kb] 缺少 Minecraft.tick / jumpFromGround，无法安装当 tick 跳跃钩子");
+        return false;
+    }
+
+    static bool callbacksSet = false;
+    if (!callbacksSet) {
+        jvmtiEventCallbacks cb{};
+        cb.Breakpoint = jr_breakpoint;
+        if (g_jvmti->SetEventCallbacks(&cb, (jint)sizeof(cb)) != JVMTI_ERROR_NONE) {
+            esp_log("[kb] SetEventCallbacks 失败");
+            return false;
+        }
+        if (g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_BREAKPOINT, nullptr)
+                != JVMTI_ERROR_NONE) {
+            esp_log("[kb] 无法启用 JVMTI BREAKPOINT");
+            return false;
+        }
+        callbacksSet = true;
+    }
+
+    if (!g_jrBp) {
+        jvmtiError e = g_jvmti->SetBreakpoint(m_clientTick, 0);
+        if (e != JVMTI_ERROR_NONE) {
+            esp_log("[kb] Minecraft.tick SetBreakpoint 失败 err=%d", (int)e);
+            return false;
+        }
+        g_jrBp = true;
+    }
+    g_jrHooked.store(true, std::memory_order_release);
+    esp_log("[kb] 已挂钩 Minecraft.tick（不改包，travel 前 jump reset）");
+    return true;
+}
+
+bool jvm_local_jump_from_ground() {
+    if (!g_env || !m_jumpFromGround) return false;
+    jr_try_jump(g_env);
+    return g_jrJumped;
 }

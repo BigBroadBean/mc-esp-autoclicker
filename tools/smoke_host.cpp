@@ -43,6 +43,11 @@ int main() {
     printf("LoadLibrary=%p err=%lu\n", mod, GetLastError());
     if (!mod) return 3;
 
+    // PE 头会在工作线程找到窗口后擦掉，必须在此之前取走导出。
+    typedef void (WINAPI *UnloadFn)();
+    UnloadFn unload = (UnloadFn)GetProcAddress(mod, "dll_unload");
+    printf("dll_unload=%p\n", (void*)unload);
+
     // 只验证加载/卸载与线程生命周期，不打开菜单，避免改写任何配置
     for (int i = 0; i < 50; ++i) {
         MSG m;
@@ -53,8 +58,6 @@ int main() {
         Sleep(100);
     }
 
-    typedef void (WINAPI *UnloadFn)();
-    UnloadFn unload = (UnloadFn)GetProcAddress(mod, "dll_unload");
     if (unload) unload();
     printf("smoke done\n");
     return 0;

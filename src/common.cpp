@@ -162,6 +162,27 @@ static void clamp_aim_settings(AimSettings& a) {
     if (a.aimHeight > 80) a.aimHeight = 80;
 }
 
+static void clamp_jumpreset_settings(JumpResetSettings& s) {
+    if (s.delayMs < 0) s.delayMs = 0;
+    if (s.delayMs > 150) s.delayMs = 150;
+    if (s.holdMs < 0) s.holdMs = 0;
+    if (s.holdMs > 200) s.holdMs = 200;
+    if (s.maxWaitMs < 200) s.maxWaitMs = 200;
+    if (s.maxWaitMs > 2500) s.maxWaitMs = 2500;
+}
+
+static void clamp_smartcrit_settings(SmartCritSettings& s) {
+    if (s.toggleKey < 0 || s.toggleKey > 254) s.toggleKey = VK_F12;
+    if (s.releaseMode < 0 || s.releaseMode >= SMART_CRIT_RELEASE_COUNT)
+        s.releaseMode = SMART_CRIT_AUTO;
+    if (s.cooldownMs < 100) s.cooldownMs = 100;
+    if (s.cooldownMs > 1000) s.cooldownMs = 1000;
+    if (s.restoreMs < 0) s.restoreMs = 0;
+    if (s.restoreMs > 250) s.restoreMs = 250;
+    if (s.knockbackWindowMs < 250) s.knockbackWindowMs = 250;
+    if (s.knockbackWindowMs > 1500) s.knockbackWindowMs = 1500;
+}
+
 static void clamp_clicker_settings(ClickerSettings& cl) {
     if (cl.cpsLeft10 < 5) cl.cpsLeft10 = 5;
     if (cl.cpsRight10 < 5) cl.cpsRight10 = 5;
@@ -265,6 +286,23 @@ void config_load(EspConfig& cfg) {
                 else if (key == "assist") seti(cfg.aim.assist);
                 else if (key == "aimHeight") seti(cfg.aim.aimHeight);
                 else if (key == "sticky") set(cfg.aim.sticky);
+            } else if (section == "jumpReset" || section == "kb" || section == "antikb") {
+                if (key == "enabled") set(cfg.jumpReset.enabled);
+                else if (key == "toggleKey") seti(cfg.jumpReset.toggleKey);
+                else if (key == "delayMs") seti(cfg.jumpReset.delayMs);
+                else if (key == "holdMs") seti(cfg.jumpReset.holdMs);
+                else if (key == "maxWaitMs") seti(cfg.jumpReset.maxWaitMs);
+            } else if (section == "smartCrit" || section == "smartCritical" || section == "crit") {
+                if (key == "enabled") set(cfg.smartCrit.enabled);
+                else if (key == "toggleKey") seti(cfg.smartCrit.toggleKey);
+                else if (key == "releaseMode" || key == "mode") seti(cfg.smartCrit.releaseMode);
+                else if (key == "requireTarget") set(cfg.smartCrit.requireTarget);
+                else if (key == "afterKnockbackOnly" || key == "knockbackOnly")
+                    set(cfg.smartCrit.afterKnockbackOnly);
+                else if (key == "cooldownMs") seti(cfg.smartCrit.cooldownMs);
+                else if (key == "restoreMs") seti(cfg.smartCrit.restoreMs);
+                else if (key == "knockbackWindowMs" || key == "windowMs")
+                    seti(cfg.smartCrit.knockbackWindowMs);
             } else if (section == "clicker" || section.rfind("clickerProfile", 0) == 0) {
                 if (section == "clicker" && key == "profileKey") {
                     seti(cfg.profileKey);
@@ -332,6 +370,8 @@ void config_load(EspConfig& cfg) {
         for (int i = 0; i < EspConfig::kClickerProfiles; ++i) cfg.profiles[i] = cfg.clicker;
     }
     clamp_aim_settings(cfg.aim);
+    clamp_jumpreset_settings(cfg.jumpReset);
+    clamp_smartcrit_settings(cfg.smartCrit);
     clamp_clicker_settings(cfg.clicker);
     for (int i = 0; i < EspConfig::kClickerProfiles; ++i) clamp_clicker_settings(cfg.profiles[i]);
 }
@@ -411,7 +451,7 @@ void config_save(const EspConfig& cfg) {
     line((std::string("smooth = ") + std::to_string(cfg.aim.smooth) + "                 ; 平滑度 1..10，越大越缓").c_str());
     line((std::string("reactionMs = ") + std::to_string(cfg.aim.reactionMs) + "              ; 获取/切换新目标后的反应延迟（毫秒）").c_str());
     line((std::string("mouseSensitivity = ") + std::to_string(cfg.aim.mouseSensitivity) + "          ; 自瞄速度微调 0.5..2.0（游戏实际灵敏度自动读取）").c_str());
-    line((std::string("predictionTicks = ") + std::to_string(cfg.aim.predictionTicks) + "          ; 预判目标移动 0..20 tick").c_str());
+    line((std::string("predictionTicks = ") + std::to_string(cfg.aim.predictionTicks) + "          ; 相对速度预判 0..20 tick（下落可带竖直）").c_str());
     line((std::string("switchCooldownMs = ") + std::to_string(cfg.aim.switchCooldownMs) + "        ; 切换目标冷却（毫秒）").c_str());
     line((std::string("secondTarget = ") + std::to_string(cfg.aim.secondTarget) + "           ; 0=自身视平线 1=真实进盒高度 2=保持进盒点 3=自定义高度中心").c_str());
     line((std::string("secondSmooth = ") + std::to_string(cfg.aim.secondSmooth) + "           ; 真实进盒点→第二落点过渡平滑度 1..10").c_str());
@@ -421,6 +461,23 @@ void config_save(const EspConfig& cfg) {
     line((std::string("assist = ") + std::to_string(cfg.aim.assist) + "                 ; 辅助强度 0..10，0=不移动 6=推荐磁吸 10=强纠").c_str());
     line((std::string("aimHeight = ") + std::to_string(cfg.aim.aimHeight) + "              ; 瞄准高度 45..80（碰撞箱底部向上百分比）").c_str());
     line((std::string("sticky = ") + b2s(cfg.aim.sticky) + "                 ; 黏锁：当前目标需明显变差才切换").c_str());
+
+    line("[jumpReset]");
+    line((std::string("enabled = ") + b2s(cfg.jumpReset.enabled) + "              ; 反击退总开关（不改包，tick 前 jump reset）").c_str());
+    line((std::string("toggleKey = ") + std::to_string(cfg.jumpReset.toggleKey) + "              ; VK_F10 = 121").c_str());
+    line((std::string("delayMs = ") + std::to_string(cfg.jumpReset.delayMs) + "                 ; 满足条件后再等这么久才跳，0=当 tick").c_str());
+    line((std::string("holdMs = ") + std::to_string(cfg.jumpReset.holdMs) + "                  ; 兼容旧配置，当前不使用").c_str());
+    line((std::string("maxWaitMs = ") + std::to_string(cfg.jumpReset.maxWaitMs) + "              ; 受击后等待落地的最长时间").c_str());
+
+    line("[smartCrit]");
+    line((std::string("enabled = ") + b2s(cfg.smartCrit.enabled) + "              ; 只处理下落时的疾跑状态，不自动起跳").c_str());
+    line((std::string("toggleKey = ") + std::to_string(cfg.smartCrit.toggleKey) + "              ; VK_F12 = 123").c_str());
+    line((std::string("releaseMode = ") + std::to_string(cfg.smartCrit.releaseMode) + "            ; 0=自动 1=松W 2=点S").c_str());
+    line((std::string("requireTarget = ") + b2s(cfg.smartCrit.requireTarget) + "          ; 仅准星存在可攻击目标时处理").c_str());
+    line((std::string("afterKnockbackOnly = ") + b2s(cfg.smartCrit.afterKnockbackOnly) + "  ; 默认只处理受击后的下落窗口").c_str());
+    line((std::string("cooldownMs = ") + std::to_string(cfg.smartCrit.cooldownMs) + "             ; 同一空中窗口的最小动作间隔").c_str());
+    line((std::string("restoreMs = ") + std::to_string(cfg.smartCrit.restoreMs) + "              ; 松开攻击后恢复 W 的缓冲").c_str());
+    line((std::string("knockbackWindowMs = ") + std::to_string(cfg.smartCrit.knockbackWindowMs) + "      ; 受击结束后仍识别为击飞的窗口").c_str());
 
     line("[colors]");
     char cb[64];

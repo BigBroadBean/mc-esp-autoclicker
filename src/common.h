@@ -99,7 +99,7 @@ struct AimSettings {
     int     smooth           = 5;           // 平滑度 1..10（1 快、10 柔）
     int     reactionMs       = 70;          // 获取/切换目标后的反应延迟（毫秒）
     float   mouseSensitivity = 1.0f;        // 自瞄速度微调；游戏实际灵敏度会自动读取
-    int     predictionTicks  = 0;           // 水平移动预判 tick 数 0..20
+    int     predictionTicks  = 0;           // 相对速度预判 tick 数 0..20（下落可带竖直，跳跃不抬准星）
     int     switchCooldownMs = 350;         // 切换目标冷却（毫秒）
     int     secondTarget     = AIM_SECOND_CUSTOM_HEIGHT; // 进盒后回到自定义高度中心
     int     secondSmooth     = 4;           // 进盒点 → 第二落点的过渡平滑度 1..10
@@ -109,6 +109,38 @@ struct AimSettings {
     int     assist           = 6;           // 辅助强度 0..10（0=不动、10=强纠）
     int     aimHeight        = 62;          // 碰撞箱底部向上的落点百分比 45..80
     bool    sticky           = true;        // 黏锁：已锁定目标优先保持，不因瞬间出圈/穿墙换人
+};
+
+// ------------------------------------------------------------
+// 反击退（落地 jump reset）
+// ------------------------------------------------------------
+struct JumpResetSettings {
+    bool    enabled   = false;   // 默认关闭
+    int     toggleKey = VK_F10;  // 开关热键
+    int     delayMs   = 0;       // 满足条件后再等这么久才跳，0 = 当 tick
+    int     holdMs    = 0;       // 兼容旧配置；当前不使用
+    int     maxWaitMs = 1200;    // 受击后等待落地的最长时间，超时放弃
+};
+
+// ------------------------------------------------------------
+// Smart 暴击：不自动起跳，只在已经下落时处理疾跑状态
+// ------------------------------------------------------------
+enum SmartCritReleaseMode {
+    SMART_CRIT_AUTO = 0,       // 有 W 按键时优先短点 S，否则再松 W
+    SMART_CRIT_RELEASE_W,      // 只松 W
+    SMART_CRIT_TAP_S,           // 只短点 S
+    SMART_CRIT_RELEASE_COUNT
+};
+
+struct SmartCritSettings {
+    bool    enabled          = false;   // 默认关闭
+    int     toggleKey        = VK_F12;  // Smart 暴击开关热键
+    int     releaseMode      = SMART_CRIT_AUTO;
+    bool    requireTarget    = true;    // 仅准星存在可攻击目标时处理
+    bool    afterKnockbackOnly = true;  // 默认只处理受击后的下落窗口
+    int     cooldownMs       = 300;     // 同一空中窗口的最小动作间隔
+    int     restoreMs        = 90;      // 松开攻击后恢复 W 前的缓冲时间
+    int     knockbackWindowMs = 900;    // 受击事件结束后仍可识别为本次击飞的窗口
 };
 
 // ------------------------------------------------------------
@@ -139,6 +171,12 @@ struct EspConfig {
 
     // 自瞄
     AimSettings aim;
+
+    // 反击退
+    JumpResetSettings jumpReset;
+
+    // Smart 暴击（只处理下落时的疾跑取消，不自动起跳）
+    SmartCritSettings smartCrit;
 
     // 连点器
     ClickerSettings clicker;             // 当前激活方案（运行时使用）
@@ -171,3 +209,6 @@ void config_save(const EspConfig& cfg);
 // 规避游戏“线程起点不在已加载模块内”的注入检测。真实函数需忽略其 LPVOID 参数。
 // ------------------------------------------------------------
 HANDLE spawn_hidden_thread(LPTHREAD_START_ROUTINE fn);
+// LoadLibrary 路径：工作线程在 GetProcAddress 已取走导出后调用，
+// 注册 .pdata 并擦掉 PE 头，避免“非模块区出现 MZ”的内存扫描。
+void stealth_finalize_module();
